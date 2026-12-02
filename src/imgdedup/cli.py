@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import contextlib
+import fnmatch
 import json
+import os
+import shlex
 import shutil
+import subprocess
+import sys
 import time
+from enum import Enum
 from pathlib import Path
-from typing import Annotated, Optional
+from typing import Annotated, Any, Optional
 
 import typer
+from rich.columns import Columns
 from rich.console import Console
 from rich.markup import escape as rich_escape
 from rich.panel import Panel
@@ -28,26 +36,159 @@ from imgdedup.io_utils import format_bytes
 from imgdedup.models import DLMode, MatchType, ReviewStatus, ScanProfile
 from imgdedup.pipeline import run_scan
 from imgdedup.preview import ImageProtocol, detect_image_protocol
-from imgdedup.verify_dl import DEFAULT_DINOV2_MODEL
+from imgdedup.verify_dl import (
+    BEST_DINOV2_MODEL,
+    BEST_GPU_DINOV2_MODEL,
+    DEFAULT_DINOV2_MODEL,
+    DLModelInfo,
+    dl_backend_status,
+    dl_device_info,
+    has_gpu_accelerator,
+    has_onnxruntime,
+    has_torch_timm,
+    list_curated_dl_models,
+    list_timm_pretrained_models,
+)
+
+
+class ExportFormat(str, Enum):
+    AUTO = "auto"
+    SQLITE = "sqlite"
+    JSON = "json"
+
+
+class ScanQuality(str, Enum):
+    FAST = "fast"
+    BALANCED = "balanced"
+    BEST = "best"
+    BEST_GPU = "best-gpu"
+
 
 app = typer.Typer(
     name="imgdedup",
     help="Multi-path duplicate & edited-text image detector (flag first, delete later).",
     no_args_is_help=True,
     rich_markup_mode="rich",
+    context_settings={"help_option_names": ["-h", "--help"]},
 )
 console = Console()
 
-DEFAULT_DB = Path(".imgdedup.db")
+_SQLITE_SUFFIXES = frozenset({".db", ".sqlite", ".sqlite3"})
 
 
-def _open_db(db_path: Path, must_exist: bool = False) -> DedupDB:
-    resolved = db_path.expanduser().resolve()
+def default_db_path() -> Path:
+    """Return the default XDG cache path for the SQLite state database."""
+    xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
+    cache_root = Path(xdg_cache).expanduser() if xdg_cache else (Path.home() / ".cache")
+    return cache_root / "imgdedup" / "imgdedup.db"
+
+
+def _resolve_db_path(db: Path | None) -> Path:
+    return (db if db is not None else default_db_path()).expanduser().resolve()
+
+
+def _effective_db(ctx: typer.Context, sub_db: Path | None) -> Path | None:
+    """Resolve DB path: explicit subcommand --db overrides global --db / IMGDEDUP_DB."""
+    if sub_db is not None:
+        return sub_db
+    if ctx.obj and isinstance(ctx.obj, dict):
+        return ctx.obj.get("db")
+    return None
+
+
+def _cmd_prefix(db: Path | None) -> str:
+    return f"imgdedup --db {db}" if db is not None else "imgdedup"
+
+
+def _resolve_scan_preset(
+    *,
+    quality: ScanQuality,
+    best: bool = False,
+    best_gpu: bool = False,
+    dl: DLMode | None,
+    dl_recall: bool | None,
+    dl_model: str | None,
+    allow_rotation: bool | None,
+    exhaustive: bool | None,
+) -> tuple[ScanQuality, DLMode, bool, str, bool, bool]:
+    """Resolve `--quality` / `--best` / `--best-gpu` preset defaults, letting explicit flags override."""
+    if best_gpu:
+        eff_quality = ScanQuality.BEST_GPU
+    elif best:
+        eff_quality = ScanQuality.BEST
+    else:
+        eff_quality = quality
+
+    if eff_quality == ScanQuality.FAST:
+        p_dl, p_recall, p_model, p_rot, p_exh = (
+            DLMode.OFF,
+            False,
+            DEFAULT_DINOV2_MODEL,
+            False,
+            False,
+        )
+    elif eff_quality == ScanQuality.BEST_GPU:
+        p_dl, p_recall, p_model, p_rot, p_exh = (
+            DLMode.ALWAYS,
+            True,
+            BEST_GPU_DINOV2_MODEL,
+            True,
+            True,
+        )
+    elif eff_quality == ScanQuality.BEST:
+        p_dl, p_recall, p_model, p_rot, p_exh = (
+            DLMode.ALWAYS,
+            True,
+            BEST_DINOV2_MODEL,
+            True,
+            True,
+        )
+    else:
+        p_dl, p_recall, p_model, p_rot, p_exh = (
+            DLMode.AUTO,
+            False,
+            DEFAULT_DINOV2_MODEL,
+            False,
+            False,
+        )
+
+    return (
+        eff_quality,
+        dl if dl is not None else p_dl,
+        dl_recall if dl_recall is not None else p_recall,
+        dl_model if dl_model is not None else p_model,
+        allow_rotation if allow_rotation is not None else p_rot,
+        exhaustive if exhaustive is not None else p_exh,
+    )
+
+
+def _open_db(db_path: Path | None, must_exist: bool = False) -> DedupDB:
+    resolved = _resolve_db_path(db_path)
     if must_exist and not resolved.exists():
         console.print(f"[red]Database not found:[/red] {resolved}")
         console.print("Run [bold]imgdedup scan <dir>[/bold] first.")
         raise typer.Exit(code=1)
     return DedupDB(resolved)
+
+
+@app.callback()
+def main(
+    ctx: typer.Context,
+    db: Annotated[
+        Optional[Path],
+        typer.Option(
+            "--db",
+            envvar="IMGDEDUP_DB",
+            help=(
+                "SQLite state/cache database to read from or write to "
+                "(default: ~/.cache/imgdedup/imgdedup.db)."
+            ),
+        ),
+    ] = None,
+) -> None:
+    """Global options shared by imgdedup commands."""
+    ctx.ensure_object(dict)
+    ctx.obj["db"] = db
 
 
 @app.command()
@@ -58,14 +199,42 @@ def version() -> None:
 
 @app.command()
 def scan(
+    ctx: typer.Context,
     paths: Annotated[
         list[Path],
         typer.Argument(help="One or more directories or image files to scan."),
     ],
     db: Annotated[
-        Path,
-        typer.Option("--db", help="Path to SQLite state/cache database."),
-    ] = DEFAULT_DB,
+        Optional[Path],
+        typer.Option("--db", hidden=True),
+    ] = None,
+    quality: Annotated[
+        ScanQuality,
+        typer.Option(
+            "--quality",
+            "-q",
+            case_sensitive=False,
+            help=(
+                "Quality preset: fast (CPU-only) | balanced (CPU + DL auto) | "
+                "best (DINOv2-base + DL recall + rotation + exhaustive<=250) | "
+                "best-gpu (DINOv2-giant-reg4 on GPU + DL recall + rotation + exhaustive<=250)."
+            ),
+        ),
+    ] = ScanQuality.BALANCED,
+    best: Annotated[
+        bool,
+        typer.Option(
+            "--best",
+            help="Shorthand for --quality best (maximum CPU/GPU quality).",
+        ),
+    ] = False,
+    best_gpu: Annotated[
+        bool,
+        typer.Option(
+            "--best-gpu",
+            help="Shorthand for --quality best-gpu (Giant DINOv2-reg4 on CUDA GPU; use nix develop .#dl-cuda).",
+        ),
+    ] = False,
     profile: Annotated[
         ScanProfile,
         typer.Option(
@@ -76,39 +245,52 @@ def scan(
         ),
     ] = ScanProfile.AUTO,
     dl: Annotated[
-        DLMode,
+        Optional[DLMode],
         typer.Option(
             "--dl",
             case_sensitive=False,
-            help="Deep-learning verification path: off | auto (uncertain pairs) | always.",
+            help="Override preset DL verification path: off | auto (uncertain pairs) | always.",
         ),
-    ] = DLMode.AUTO,
+    ] = None,
     dl_recall: Annotated[
-        bool,
+        Optional[bool],
         typer.Option(
             "--dl-recall/--no-dl-recall",
-            help="Also use DL embeddings for global candidate recall (slower, catches extreme edits).",
+            help="Override preset DL global candidate recall (slower, catches extreme edits).",
         ),
-    ] = False,
+    ] = None,
     dl_model: Annotated[
-        str,
-        typer.Option("--dl-model", help="timm model name for DL verification."),
-    ] = DEFAULT_DINOV2_MODEL,
+        Optional[str],
+        typer.Option(
+            "--dl-model",
+            help="Override preset timm model name for DL verification (run 'imgdedup models' to list).",
+        ),
+    ] = None,
+    dl_device: Annotated[
+        Optional[str],
+        typer.Option(
+            "--dl-device",
+            help="Device for PyTorch DL inference: auto (CUDA/XPU/MPS -> CPU) | cuda | cpu | mps.",
+        ),
+    ] = None,
     onnx_model: Annotated[
         Optional[Path],
         typer.Option("--onnx-model", help="Optional local ONNX embedding model path."),
     ] = None,
     allow_rotation: Annotated[
-        bool,
-        typer.Option("--allow-rotation", help="Allow rotated matches during RANSAC alignment."),
-    ] = False,
-    exhaustive: Annotated[
-        bool,
+        Optional[bool],
         typer.Option(
-            "--exhaustive",
-            help="Check all pairs directly without hash pruning (for small folders <= 250 files).",
+            "--allow-rotation/--no-allow-rotation",
+            help="Override preset rotation matching during RANSAC alignment.",
         ),
-    ] = False,
+    ] = None,
+    exhaustive: Annotated[
+        Optional[bool],
+        typer.Option(
+            "--exhaustive/--no-exhaustive",
+            help="Override preset exhaustive all-pairs checking (for small folders <= 250 files).",
+        ),
+    ] = None,
     recursive: Annotated[
         bool,
         typer.Option("--recursive/--no-recursive", help="Scan subdirectories recursively."),
@@ -134,7 +316,58 @@ def scan(
     ] = None,
 ) -> None:
     """Scan images using the multi-path pipeline and record duplicates in SQLite."""
-    with _open_db(db, must_exist=False) as store:
+    eff_db = _effective_db(ctx, db)
+    (
+        eff_quality,
+        eff_dl,
+        eff_dl_recall,
+        eff_dl_model,
+        eff_allow_rotation,
+        eff_exhaustive,
+    ) = _resolve_scan_preset(
+        quality=quality,
+        best=best,
+        best_gpu=best_gpu,
+        dl=dl,
+        dl_recall=dl_recall,
+        dl_model=dl_model,
+        allow_rotation=allow_rotation,
+        exhaustive=exhaustive,
+    )
+
+    if eff_quality in (ScanQuality.BEST, ScanQuality.BEST_GPU) and eff_dl != DLMode.OFF:
+        dl_ok, dl_desc = dl_backend_status(onnx_model, model_name=eff_dl_model)
+        if not dl_ok:
+            reason = f" ({dl_desc})" if dl_desc and dl_desc != "unavailable" else ""
+            shell_hint = "nix develop .#dl-cuda" if eff_quality == ScanQuality.BEST_GPU else "nix develop .#dl"
+            flag_label = "--best-gpu" if eff_quality == ScanQuality.BEST_GPU else "--best"
+            console.print(
+                f"[bold yellow]Warning:[/bold yellow] [bold]{flag_label}[/bold] requested, but deep-learning "
+                f"dependencies are unavailable{reason}. Continuing with exhaustive CPU + rotation "
+                f"matching. Run inside [bold cyan]{shell_hint}[/bold cyan] to enable Stage 4 DL."
+            )
+        elif (
+            eff_quality == ScanQuality.BEST_GPU
+            and onnx_model is None
+            and (dl_device or "auto").strip().lower() != "cpu"
+            and not has_gpu_accelerator()
+        ):
+            if dl_model is None:
+                eff_dl_model = BEST_DINOV2_MODEL
+                console.print(
+                    "[bold yellow]Warning:[/bold yellow] [bold]--best-gpu[/bold] requested, but no GPU "
+                    "accelerator is available in this PyTorch environment. Falling back to "
+                    f"[bold]{BEST_DINOV2_MODEL}[/bold] on CPU. For NVIDIA CUDA acceleration with "
+                    f"[bold]{BEST_GPU_DINOV2_MODEL}[/bold], run inside [bold cyan]nix develop .#dl-cuda[/bold cyan]."
+                )
+            else:
+                console.print(
+                    "[bold yellow]Warning:[/bold yellow] No GPU accelerator detected; running "
+                    f"[bold]{eff_dl_model}[/bold] on CPU. For NVIDIA CUDA acceleration, run inside "
+                    "[bold cyan]nix develop .#dl-cuda[/bold cyan]."
+                )
+
+    with _open_db(eff_db, must_exist=False) as store:
         with Progress(
             SpinnerColumn(),
             TextColumn("[progress.description]{task.description}"),
@@ -158,12 +391,13 @@ def scan(
                 include_hidden=include_hidden,
                 prune_missing=prune,
                 scan_profile=profile,
-                dl_mode=dl,
-                dl_recall=dl_recall,
-                dl_model=dl_model,
+                dl_mode=eff_dl,
+                dl_recall=eff_dl_recall,
+                dl_model=eff_dl_model,
+                dl_device=dl_device,
                 onnx_model=onnx_model,
-                allow_rotation=allow_rotation,
-                exhaustive=exhaustive,
+                allow_rotation=eff_allow_rotation,
+                exhaustive=eff_exhaustive,
                 workers=workers,
                 progress=_cb,
             )
@@ -183,7 +417,7 @@ def scan(
         f"[bold]Pipeline:[/bold] {stats.exact_pairs} exact pairs | "
         f"{stats.candidate_pairs} visual candidates -> {stats.cpu_verified_pairs} CPU verified | "
         f"DL escalated: {stats.dl_escalated_pairs} (confirmed: {stats.dl_confirmed_pairs})",
-        f"[bold]DL Backend:[/bold] {stats.dl_backend_used}",
+        f"[bold]Quality:[/bold] {eff_quality.value}  |  [bold]DL Backend:[/bold] {stats.dl_backend_used}",
         "",
         f"[bold]Duplicate Groups Found:[/bold] [bold yellow]{stats.total_groups}[/bold yellow]  "
         f"([green]exact={by_t['exact']}[/green], "
@@ -197,18 +431,23 @@ def scan(
     console.print(Panel("\n".join(lines), title="imgdedup scan complete", expand=False))
 
     if stats.total_groups > 0:
+        cmd = _cmd_prefix(eff_db)
         console.print(
             "Next steps:\n"
-            f"  • Interactive TUI review: [bold cyan]imgdedup review --db {db}[/bold cyan]\n"
-            f"  • CLI list groups:        [bold cyan]imgdedup list --db {db}[/bold cyan]\n"
-            f"  • Flag exact copies only: [bold cyan]imgdedup flag --auto-exact --db {db}[/bold cyan]\n"
-            f"  • Preview deletions:      [bold cyan]imgdedup apply --db {db}[/bold cyan]"
+            f"  • Interactive TUI review: [bold cyan]{cmd} review[/bold cyan]\n"
+            f"  • CLI list groups:        [bold cyan]{cmd} list[/bold cyan]\n"
+            f"  • Flag exact copies only: [bold cyan]{cmd} flag --auto-exact[/bold cyan]\n"
+            f"  • Preview deletions:      [bold cyan]{cmd} apply[/bold cyan]"
         )
 
 
 @app.command()
 def review(
-    db: Annotated[Path, typer.Option("--db", help="Path to SQLite database.")] = DEFAULT_DB,
+    ctx: typer.Context,
+    db: Annotated[
+        Optional[Path],
+        typer.Option("--db", hidden=True),
+    ] = None,
     filter_mode: Annotated[
         str,
         typer.Option(
@@ -228,7 +467,8 @@ def review(
     ] = ImageProtocol.AUTO,
 ) -> None:
     """Open the interactive Textual TUI to inspect duplicates and flag files."""
-    resolved = db.expanduser().resolve()
+    eff_db = _effective_db(ctx, db)
+    resolved = _resolve_db_path(eff_db)
     if not resolved.exists():
         console.print(f"[red]Database not found:[/red] {resolved}")
         console.print("Run [bold]imgdedup scan <dir>[/bold] first.")
@@ -246,19 +486,25 @@ def review(
         summary = store.get_summary()
         del_count = summary["member_status_counts"]["delete"]
         if del_count > 0:
+            cmd = _cmd_prefix(eff_db)
             console.print(
                 f"\n[bold]{del_count}[/bold] file(s) flagged for deletion "
                 f"({format_bytes(summary['flagged_delete_bytes'])}). "
-                f"Run [bold cyan]imgdedup apply --db {db}[/bold cyan] to preview or execute."
+                f"Run [bold cyan]{cmd} apply[/bold cyan] to preview or execute."
             )
 
 
 @app.command()
 def status(
-    db: Annotated[Path, typer.Option("--db", help="Path to SQLite database.")] = DEFAULT_DB,
+    ctx: typer.Context,
+    db: Annotated[
+        Optional[Path],
+        typer.Option("--db", hidden=True),
+    ] = None,
 ) -> None:
     """Show summary of indexed images, duplicate groups, and review flags."""
-    with _open_db(db, must_exist=True) as store:
+    eff_db = _effective_db(ctx, db)
+    with _open_db(eff_db, must_exist=True) as store:
         s = store.get_summary()
 
     by_t = s["groups_by_type"]
@@ -286,7 +532,11 @@ def status(
 
 @app.command("list")
 def list_groups(
-    db: Annotated[Path, typer.Option("--db", help="Path to SQLite database.")] = DEFAULT_DB,
+    ctx: typer.Context,
+    db: Annotated[
+        Optional[Path],
+        typer.Option("--db", hidden=True),
+    ] = None,
     match_type: Annotated[
         Optional[MatchType],
         typer.Option("--type", "-t", case_sensitive=False, help="Filter by match type."),
@@ -305,7 +555,8 @@ def list_groups(
     ] = False,
 ) -> None:
     """List detected duplicate groups and member review flags."""
-    with _open_db(db, must_exist=True) as store:
+    eff_db = _effective_db(ctx, db)
+    with _open_db(eff_db, must_exist=True) as store:
         groups = store.get_groups(
             match_type=match_type,
             only_unreviewed=unreviewed,
@@ -321,7 +572,6 @@ def list_groups(
                         {
                             "path": m.image.path,
                             "status": m.status.value,
-                            "recommended_keep": m.recommended_keep,
                             "width": m.image.width,
                             "height": m.image.height,
                             "file_size": m.image.file_size,
@@ -352,6 +602,7 @@ def list_groups(
             ),
             show_lines=False,
         )
+        table.add_column("#", justify="right", style="dim")
         table.add_column("Flag", width=10)
         table.add_column("Path", overflow="fold")
         table.add_column("Res", justify="right")
@@ -359,17 +610,17 @@ def list_groups(
         table.add_column("Fmt")
         table.add_column("Engine")
 
-        for m in g.members:
+        for idx, m in enumerate(g.members, start=1):
             flag_color = {
                 ReviewStatus.DELETE: "bold red",
                 ReviewStatus.KEEP: "bold green",
                 ReviewStatus.DISMISSED: "dim cyan",
                 ReviewStatus.UNREVIEWED: "dim",
             }[m.status]
-            star = "★ " if m.recommended_keep else "  "
             table.add_row(
+                str(idx),
                 f"[{flag_color}]{m.status.value.upper()}[/{flag_color}]",
-                f"{star}{rich_escape(m.image.path)}",
+                rich_escape(m.image.path),
                 f"{m.image.width}x{m.image.height}",
                 format_bytes(m.image.file_size),
                 m.image.img_format,
@@ -380,7 +631,11 @@ def list_groups(
 
 @app.command()
 def flag(
-    db: Annotated[Path, typer.Option("--db", help="Path to SQLite database.")] = DEFAULT_DB,
+    ctx: typer.Context,
+    db: Annotated[
+        Optional[Path],
+        typer.Option("--db", hidden=True),
+    ] = None,
     delete: Annotated[
         Optional[list[Path]],
         typer.Option("--delete", "-d", help="Flag image path(s) for deletion."),
@@ -397,13 +652,6 @@ def flag(
         Optional[list[int]],
         typer.Option("--dismiss-group", help="Dismiss entire group ID(s) as non-duplicates."),
     ] = None,
-    keep_recommended: Annotated[
-        Optional[list[int]],
-        typer.Option(
-            "--keep-recommended",
-            help="For group ID(s), mark ★ recommended image KEEP and flag rest DELETE.",
-        ),
-    ] = None,
     auto_exact: Annotated[
         bool,
         typer.Option(
@@ -413,7 +661,8 @@ def flag(
     ] = False,
 ) -> None:
     """Flag or unflag files in the review DB (never deletes files on disk)."""
-    with _open_db(db, must_exist=True) as store:
+    eff_db = _effective_db(ctx, db)
+    with _open_db(eff_db, must_exist=True) as store:
         changed = 0
 
         for status_val, path_list in (
@@ -436,21 +685,6 @@ def flag(
             console.print(f"Dismissed group #{gid} ({n} files).")
             changed += n
 
-        if keep_recommended:
-            all_groups = {g.group_id: g for g in store.get_groups()}
-            for gid in keep_recommended:
-                grp = all_groups.get(gid)
-                if grp is None:
-                    console.print(f"[yellow]Group not found:[/yellow] #{gid}")
-                    continue
-                for m in grp.members:
-                    if m.image.id is None:
-                        continue
-                    st = ReviewStatus.KEEP if m.recommended_keep else ReviewStatus.DELETE
-                    store.set_flag(m.image.id, st)
-                    changed += 1
-                console.print(f"Group #{gid}: marked ★ keeper KEEP and flagged rest DELETE.")
-
         if auto_exact:
             total_kept = 0
             total_flagged = 0
@@ -470,7 +704,11 @@ def flag(
 
 @app.command()
 def apply(
-    db: Annotated[Path, typer.Option("--db", help="Path to SQLite database.")] = DEFAULT_DB,
+    ctx: typer.Context,
+    db: Annotated[
+        Optional[Path],
+        typer.Option("--db", hidden=True),
+    ] = None,
     execute: Annotated[
         bool,
         typer.Option(
@@ -505,7 +743,8 @@ def apply(
     ] = False,
 ) -> None:
     """Apply previously flagged deletions (dry-run by default; supports quarantine or delete)."""
-    with _open_db(db, must_exist=True) as store:
+    eff_db = _effective_db(ctx, db)
+    with _open_db(eff_db, must_exist=True) as store:
         groups = store.get_groups()
         to_process: list[tuple[int, Path, int, int]] = []  # (group_id, path, image_id, size)
         blocked_groups: list[int] = []
@@ -549,9 +788,10 @@ def apply(
         )
 
         if not execute:
+            cmd = _cmd_prefix(eff_db)
             console.print(
                 "\n[bold cyan]DRY RUN[/bold cyan] — no files were modified.\n"
-                f"Re-run with [bold]imgdedup apply --execute --db {db}[/bold]"
+                f"Re-run with [bold]{cmd} apply --execute[/bold]"
                 + (" --permanent" if permanent else f" --quarantine {quarantine}")
                 + " to apply."
             )
@@ -643,14 +883,51 @@ def undo(
 
 @app.command()
 def export(
-    db: Annotated[Path, typer.Option("--db", help="Path to SQLite database.")] = DEFAULT_DB,
+    ctx: typer.Context,
+    db: Annotated[
+        Optional[Path],
+        typer.Option("--db", hidden=True),
+    ] = None,
     output: Annotated[
         Optional[Path],
-        typer.Option("--output", "-o", help="Write JSON output to file instead of stdout."),
+        typer.Option(
+            "--output",
+            "-o",
+            help="Destination file path (e.g. snapshot.db for a reloadable SQLite copy, or report.json for JSON).",
+        ),
     ] = None,
+    fmt: Annotated[
+        ExportFormat,
+        typer.Option(
+            "--format",
+            "-F",
+            case_sensitive=False,
+            help="Export format: auto (.db/.sqlite -> sqlite, else json) | sqlite | json.",
+        ),
+    ] = ExportFormat.AUTO,
 ) -> None:
-    """Export complete scan results, groups, evidence, and review flags as JSON."""
-    with _open_db(db, must_exist=True) as store:
+    """Export the active state database (selected via global --db) as a reloadable SQLite snapshot (.db) or JSON report."""
+    eff_db = _effective_db(ctx, db)
+    resolved_fmt = fmt
+    if resolved_fmt == ExportFormat.AUTO:
+        if output is not None and output.suffix.lower() in _SQLITE_SUFFIXES:
+            resolved_fmt = ExportFormat.SQLITE
+        else:
+            resolved_fmt = ExportFormat.JSON
+
+    if resolved_fmt == ExportFormat.SQLITE:
+        if output is None:
+            console.print("[red]Error:[/red] Pass [bold]-o <path.db>[/bold] when exporting a SQLite database.")
+            raise typer.Exit(code=2)
+        with _open_db(eff_db, must_exist=True) as store:
+            dest = store.backup_to(output)
+        console.print(
+            f"[green]Exported SQLite database to[/green] {dest}\n"
+            f"Use it directly with: [bold cyan]imgdedup --db {dest} review[/bold cyan]"
+        )
+        return
+
+    with _open_db(eff_db, must_exist=True) as store:
         payload = json.dumps(store.export_dict(), indent=2)
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -658,3 +935,237 @@ def export(
         console.print(f"[green]Exported JSON report to[/green] {output.resolve()}")
     else:
         print(payload)
+
+
+def _make_pager() -> tuple[Any, bool]:
+    """Return `(rich.pager.Pager, use_styles)` using `$PAGER` or `less -R`."""
+    from rich.pager import Pager, SystemPager
+
+    pager_env = os.environ.get("PAGER", "").strip()
+    if pager_env:
+        cmd = shlex.split(pager_env)
+    elif shutil.which("less"):
+        cmd = ["less", "-R"]
+    else:
+        return SystemPager(), False
+
+    use_styles = True
+    env = os.environ.copy()
+    exe_name = Path(cmd[0]).name if cmd else ""
+    if exe_name == "less":
+        less_flags = env.get("LESS", "")
+        if "R" not in less_flags:
+            env["LESS"] = f"{less_flags}R"
+    elif exe_name == "more":
+        use_styles = False
+
+    class _SubprocessPager(Pager):
+        def show(self, content: str) -> None:
+            try:
+                subprocess.run(cmd, input=content, text=True, env=env, check=False)
+            except OSError:
+                SystemPager().show(content)
+
+    return _SubprocessPager(), use_styles
+
+
+def _model_info_to_dict(m: DLModelInfo) -> dict[str, Any]:
+    preset_clean = m.preset.rstrip("*") if m.preset != "-" else None
+    return {
+        "name": m.name,
+        "backend": m.backend,
+        "preset": preset_clean,
+        "is_default": m.name == DEFAULT_DINOV2_MODEL,
+        "size": m.size,
+        "embed_dim": int(m.embed_dim) if m.embed_dim.isdigit() else None,
+        "speed": m.speed,
+        "matching": m.matching,
+        "recommended": m.recommended,
+        "features": m.features,
+    }
+
+
+def _stdout_is_tty() -> bool:
+    return bool(sys.stdout.isatty())
+
+
+def _pager_ctx(enabled: bool) -> Any:
+    if not enabled:
+        return contextlib.nullcontext()
+    pager_obj, use_styles = _make_pager()
+    return console.pager(pager=pager_obj, styles=use_styles)
+
+
+@app.command("models")
+def list_models(
+    full: Annotated[
+        bool,
+        typer.Option(
+            "--full",
+            help=(
+                "Show all curated DINOv2 variants (including reg4 & giant) and all installed "
+                "timm pretrained models (opens in pager by default on a TTY)."
+            ),
+        ),
+    ] = False,
+    search: Annotated[
+        Optional[str],
+        typer.Option(
+            "--search",
+            "-s",
+            help="Filter available pretrained timm models by glob pattern (e.g. '*dinov3*', '*clip*').",
+        ),
+    ] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit structured JSON to stdout."),
+    ] = False,
+    pager: Annotated[
+        Optional[bool],
+        typer.Option(
+            "--pager/--no-pager",
+            help="Display output in a pager (defaults to auto: enabled for large timm listings on a TTY).",
+        ),
+    ] = None,
+) -> None:
+    """List Stage 4 deep-learning models and compare their features/trade-offs."""
+    timm_ok = has_torch_timm()
+    onnx_ok = has_onnxruntime()
+    device_type, gpu_name = dl_device_info() if timm_ok else ("cpu", None)
+    env_info = {
+        "timm_available": timm_ok,
+        "onnx_available": onnx_ok,
+        "device": device_type if timm_ok else None,
+        "gpu_name": gpu_name,
+    }
+    is_tty = _stdout_is_tty()
+
+    if search is not None:
+        pattern = search if any(ch in search for ch in "*?[") else f"*{search}*"
+        curated_matches = [
+            m
+            for m in list_curated_dl_models(full=True)
+            if fnmatch.fnmatch(m.name.lower(), pattern.lower())
+        ]
+        timm_matches = list_timm_pretrained_models(pattern) if timm_ok else []
+
+        if as_json:
+            payload = {
+                "environment": env_info,
+                "full": full,
+                "search": pattern,
+                "curated": [_model_info_to_dict(m) for m in curated_matches],
+                "timm_models": timm_matches,
+            }
+            print(json.dumps(payload, indent=2))
+            return
+
+        auto_page = timm_ok and len(timm_matches) > 60
+        use_pager = (pager if pager is not None else auto_page) and is_tty
+
+        with _pager_ctx(use_pager):
+            if timm_ok:
+                if not timm_matches:
+                    console.print(f"[dim]No pretrained timm models match '{rich_escape(pattern)}'.[/dim]")
+                    return
+                console.print(
+                    f"[bold]Matching pretrained timm models[/bold] "
+                    f"([cyan]{len(timm_matches)}[/cyan] for [bold]{rich_escape(pattern)}[/bold]):"
+                )
+                console.print(Columns([rich_escape(m) for m in timm_matches], equal=False, expand=False))
+                return
+
+            if curated_matches:
+                for m in curated_matches:
+                    console.print(f"  [cyan]{rich_escape(m.name)}[/cyan] — {m.features}")
+            else:
+                console.print(f"[dim]No curated models match '{rich_escape(pattern)}'.[/dim]")
+            console.print(
+                "[yellow]Note:[/yellow] Install DL dependencies ([bold cyan]nix develop .#dl[/bold cyan]) "
+                "to search all pretrained timm backbones."
+            )
+        return
+
+    curated = list_curated_dl_models(full=full)
+    extra_timm: list[str] = []
+    if full and timm_ok:
+        curated_names = {m.name for m in curated if m.backend == "timm"}
+        extra_timm = [m for m in list_timm_pretrained_models("*") if m not in curated_names]
+
+    if as_json:
+        payload = {
+            "environment": env_info,
+            "full": full,
+            "search": None,
+            "curated": [_model_info_to_dict(m) for m in curated],
+            "timm_models": extra_timm,
+        }
+        print(json.dumps(payload, indent=2))
+        return
+
+    auto_page = full and timm_ok and bool(extra_timm)
+    use_pager = (pager if pager is not None else auto_page) and is_tty
+
+    with _pager_ctx(use_pager):
+        title = (
+            "Stage 4 Deep-Learning Models (all curated variants)"
+            if full
+            else "Stage 4 Deep-Learning Models (recommended)"
+        )
+        table = Table(title=title, show_lines=False)
+        table.add_column("Model", style="bold cyan", overflow="fold")
+        table.add_column("Preset", no_wrap=True)
+        table.add_column("Size", justify="right", no_wrap=True)
+        table.add_column("Speed", no_wrap=True)
+        table.add_column("Features / Differences", min_width=20)
+
+        for m in curated:
+            preset_cell = f"[green]{m.preset}[/green]" if m.preset != "-" else "[dim]-[/dim]"
+            table.add_row(
+                rich_escape(m.name),
+                preset_cell,
+                m.size,
+                m.speed,
+                m.features,
+            )
+        console.print(table)
+        console.print("[dim]* default scan preset (--quality balanced)[/dim]")
+
+        if timm_ok:
+            if device_type != "cpu":
+                gpu_label = gpu_name or device_type.upper()
+                timm_tag = f"[green]available ({device_type.upper()}: {rich_escape(gpu_label)})[/green]"
+            else:
+                timm_tag = "[green]available[/green] [dim](CPU only — use nix develop .#dl-cuda for NVIDIA GPU)[/dim]"
+        else:
+            timm_tag = "[yellow]not installed (use nix develop .#dl or .#dl-cuda)[/yellow]"
+        onnx_tag = "[green]available[/green]" if onnx_ok else "[dim]not installed[/dim]"
+        console.print(
+            f"DL backends in current environment: PyTorch/timm={timm_tag}  |  ONNX Runtime={onnx_tag}"
+        )
+        console.print(
+            "Use with: [bold cyan]imgdedup scan <dir> --dl-model <model>[/bold cyan] "
+            "(or [bold cyan]--onnx-model <file.onnx>[/bold cyan])"
+        )
+
+        if not full:
+            console.print(
+                "[dim]Tip: run [bold]imgdedup models --full[/bold] to see all DINOv2 variants "
+                "(reg4, giant) and all installed timm models, or "
+                "[bold]imgdedup models --search <pattern>[/bold] to filter.[/dim]"
+            )
+            return
+
+        if not timm_ok:
+            console.print(
+                "\n[yellow]Note:[/yellow] Run inside [bold cyan]nix develop .#dl[/bold cyan] "
+                "to also list all pretrained timm backbones."
+            )
+            return
+
+        console.print(
+            f"\n[bold]All additional pretrained timm backbones[/bold] "
+            f"([cyan]{len(extra_timm)}[/cyan] models; ViTs use global+patch tokens, "
+            "CNNs use global cosine only; default thresholds are tuned for DINOv2):"
+        )
+        console.print(Columns([rich_escape(m) for m in extra_timm], equal=False, expand=False))

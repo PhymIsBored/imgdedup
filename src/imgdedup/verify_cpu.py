@@ -34,6 +34,9 @@ class PatchComparisonStats:
     changed_pixel_frac: float
     diff_edge_density: float
     p95_diff: float
+    changed_pixel_count: int = 0
+    changed_peak_diff: float = 0.0
+    changed_bbox_frac: float = 0.0
 
 
 def compare_aligned_patches(
@@ -91,19 +94,38 @@ def compare_aligned_patches(
     edges_b = cv2.Canny(gray_b.astype(np.uint8), 60, 160) > 0
     edges_union = edges_a | edges_b
 
-    valid_diffs = diff_map[m_work]
+    # Erode interior warp-boundary pixels of valid_mask so cv2.warpAffine's black
+    # border cannot bleed through the 3x3 Gaussian blur / Canny edges into diff stats.
+    if not m_work.all():
+        padded_mask = np.pad(m_work.astype(np.uint8), 3, mode="constant", constant_values=1)
+        diff_mask = cv2.erode(padded_mask, np.ones((7, 7), dtype=np.uint8))[3:-3, 3:-3] > 0
+        if not diff_mask.any():
+            diff_mask = m_work
+    else:
+        diff_mask = m_work
+
+    valid_diffs = diff_map[diff_mask]
     if valid_diffs.size > 0:
-        changed_px_mask = m_work & (diff_map > 28.0)
-        changed_pixel_frac = float(changed_px_mask.sum()) / float(valid_diffs.size)
+        changed_px_mask = diff_mask & (diff_map > 28.0)
+        changed_pixel_count = int(changed_px_mask.sum())
+        changed_pixel_frac = float(changed_pixel_count) / float(valid_diffs.size)
         p95_diff = float(np.percentile(valid_diffs, 95))
-        if changed_px_mask.any():
+        changed_peak_diff = float(valid_diffs.max())
+        if changed_pixel_count > 0:
             diff_edge_density = float(edges_union[changed_px_mask].mean())
+            cy, cx = np.nonzero(changed_px_mask)
+            bbox_area = float((int(cy.max()) - int(cy.min()) + 1) * (int(cx.max()) - int(cx.min()) + 1))
+            changed_bbox_frac = bbox_area / float(max(valid_diffs.size, 1))
         else:
             diff_edge_density = 0.0
+            changed_bbox_frac = 0.0
     else:
+        changed_pixel_count = 0
         changed_pixel_frac = 1.0
         p95_diff = 255.0
+        changed_peak_diff = 255.0
         diff_edge_density = 0.0
+        changed_bbox_frac = 0.0
 
     # Grid evaluation
     c1 = (0.01 * 255.0) ** 2
@@ -187,6 +209,9 @@ def compare_aligned_patches(
             changed_pixel_frac=changed_pixel_frac,
             diff_edge_density=diff_edge_density,
             p95_diff=p95_diff,
+            changed_pixel_count=changed_pixel_count,
+            changed_peak_diff=changed_peak_diff,
+            changed_bbox_frac=changed_bbox_frac,
         )
 
     arr = np.array(textured_sims, dtype=np.float32)
@@ -212,6 +237,9 @@ def compare_aligned_patches(
         changed_pixel_frac=changed_pixel_frac,
         diff_edge_density=diff_edge_density,
         p95_diff=p95_diff,
+        changed_pixel_count=changed_pixel_count,
+        changed_peak_diff=changed_peak_diff,
+        changed_bbox_frac=changed_bbox_frac,
     )
 
 
@@ -230,6 +258,10 @@ class RansacAlignment:
     unmapped_bottom_a: float
     unmapped_top_b: float
     unmapped_bottom_b: float
+    unmapped_left_a: float = 0.0
+    unmapped_right_a: float = 0.0
+    unmapped_left_b: float = 0.0
+    unmapped_right_b: float = 0.0
     matrix: np.ndarray | None = None
     warped_b: np.ndarray | None = None
     valid_mask: np.ndarray | None = None
@@ -396,19 +428,28 @@ def _run_detector_ransac(
     )
     overlap_b = float(valid_b.mean())
 
-    # Detect unmapped top/bottom strips (caption bars or crops)
-    def _unmapped_strips(mask: np.ndarray) -> tuple[float, float]:
-        mh = mask.shape[0]
+    # Detect unmapped top/bottom/left/right strips (caption bars or crops)
+    def _unmapped_strips(mask: np.ndarray) -> tuple[float, float, float, float]:
+        mh, mw = mask.shape[:2]
         row_cov = mask.mean(axis=1)
         ys = np.nonzero(row_cov > 0.25)[0]
         if ys.size == 0:
-            return 0.0, 0.0
-        top_frac = float(ys[0]) / float(mh)
-        bottom_frac = float(mh - 1 - ys[-1]) / float(mh)
-        return top_frac, bottom_frac
+            top_frac, bottom_frac = 0.0, 0.0
+        else:
+            top_frac = float(ys[0]) / float(mh)
+            bottom_frac = float(mh - 1 - ys[-1]) / float(mh)
 
-    top_a, bot_a = _unmapped_strips(valid_mask)
-    top_b, bot_b = _unmapped_strips(valid_b)
+        col_cov = mask.mean(axis=0)
+        xs = np.nonzero(col_cov > 0.25)[0]
+        if xs.size == 0:
+            left_frac, right_frac = 0.0, 0.0
+        else:
+            left_frac = float(xs[0]) / float(mw)
+            right_frac = float(mw - 1 - xs[-1]) / float(mw)
+        return top_frac, bottom_frac, left_frac, right_frac
+
+    top_a, bot_a, left_a, right_a = _unmapped_strips(valid_mask)
+    top_b, bot_b, left_b, right_b = _unmapped_strips(valid_b)
 
     return RansacAlignment(
         success=True,
@@ -424,6 +465,10 @@ def _run_detector_ransac(
         unmapped_bottom_a=bot_a,
         unmapped_top_b=top_b,
         unmapped_bottom_b=bot_b,
+        unmapped_left_a=left_a,
+        unmapped_right_a=right_a,
+        unmapped_left_b=left_b,
+        unmapped_right_b=right_b,
         matrix=matrix,
         warped_b=warped_b,
         valid_mask=valid_mask,
@@ -467,8 +512,16 @@ def align_pair_ransac(
     return res
 
 
-def _strip_has_text_bar(rgb: np.ndarray, top_frac: float, bottom_frac: float) -> bool:
+def _strip_has_text_bar(
+    rgb: np.ndarray,
+    top_frac: float,
+    bottom_frac: float,
+    side_unmapped: float = 0.0,
+) -> bool:
     """Check if an unmapped top/bottom strip looks like a solid-background caption bar."""
+    # Meme caption bars are added full-width; significant horizontal cropping indicates a 2D crop
+    if side_unmapped >= 0.04:
+        return False
     h, w = rgb.shape[:2]
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     for frac, is_top in ((top_frac, True), (bottom_frac, False)):
@@ -480,8 +533,14 @@ def _strip_has_text_bar(rgb: np.ndarray, top_frac: float, bottom_frac: float) ->
             continue
         white_frac = float((strip >= 225).mean())
         black_frac = float((strip <= 30).mean())
-        if max(white_frac, black_frac) >= 0.60:
-            return True
+        if white_frac >= 0.60:
+            ink_frac = float((strip <= 120).mean())
+            if 0.015 <= ink_frac <= 0.38:
+                return True
+        elif black_frac >= 0.60:
+            ink_frac = float((strip >= 135).mean())
+            if 0.015 <= ink_frac <= 0.38:
+                return True
     return False
 
 
@@ -493,6 +552,7 @@ def _classify_verified_match(
     caption_bar_diff: bool,
     unmapped_strip_ratio: float,
     is_manga: bool,
+    min_overlap: float = 1.0,
 ) -> tuple[MatchType, float]:
     """Classify a verified match as REENCODED, EDITED_TEXT, or SIMILAR_VARIANT."""
     # Base confidence from robust patch similarity
@@ -511,10 +571,31 @@ def _classify_verified_match(
         return MatchType.EDITED_TEXT, max(conf, 0.85)
 
     # 2. Significant localized edits on a very strongly matching background -> EDITED_TEXT
+    # Note: small realistic text edits often cover < 5% of pixels (where p95_diff stays near 0),
+    # so we also detect compact high-contrast sharp-edged diff clusters.
+    has_sharp_localized_edit = (
+        stats.changed_pixel_count >= 25
+        and stats.changed_pixel_frac >= 0.0005
+        and stats.changed_peak_diff >= 45.0
+        and stats.diff_edge_density >= 0.20
+        and (stats.changed_bbox_frac <= 0.35 or stats.changed_pixel_frac >= 0.006)
+    )
     has_localized_edits = (
-        (stats.changed_patch_count >= 2 and stats.changed_patch_ratio >= 0.025 and stats.p95_diff >= 30.0)
-        or (stats.changed_pixel_frac >= 0.012 and stats.p95_diff >= 35.0)
-        or (stats.changed_patch_count >= 3 and stats.diff_edge_density >= 0.08 and stats.changed_pixel_frac >= 0.006)
+        has_sharp_localized_edit
+        or (
+            stats.changed_patch_count >= 2
+            and stats.changed_patch_ratio >= 0.025
+            and (stats.p95_diff >= 30.0 or stats.changed_peak_diff >= 65.0)
+        )
+        or (
+            stats.changed_pixel_frac >= 0.012
+            and (stats.p95_diff >= 35.0 or stats.changed_peak_diff >= 65.0)
+        )
+        or (
+            stats.changed_patch_count >= 3
+            and stats.diff_edge_density >= 0.08
+            and stats.changed_pixel_frac >= 0.006
+        )
     )
 
     if has_localized_edits:
@@ -525,8 +606,8 @@ def _classify_verified_match(
         return MatchType.SIMILAR_VARIANT, conf
 
     # 3. Clean visual match with no localized edits -> REENCODED (or cropped variant)
-    if unmapped_strip_ratio >= 0.12:
-        # Notably cropped without a caption bar
+    if unmapped_strip_ratio >= 0.12 or min_overlap <= 0.88:
+        # Notably cropped (vertically, horizontally, or overall area) without a caption bar
         return MatchType.SIMILAR_VARIANT, conf
 
     if stats.textured_match_ratio >= (0.86 if is_manga else 0.90) and stats.changed_pixel_frac < 0.015:
@@ -671,11 +752,32 @@ def verify_pair_cpu(
             ransac.unmapped_bottom_a,
             ransac.unmapped_top_b,
             ransac.unmapped_bottom_b,
+            ransac.unmapped_left_a,
+            ransac.unmapped_right_a,
+            ransac.unmapped_left_b,
+            ransac.unmapped_right_b,
         )
+        side_unmapped_a = max(ransac.unmapped_left_a, ransac.unmapped_right_a)
+        side_unmapped_b = max(ransac.unmapped_left_b, ransac.unmapped_right_b)
+        min_overlap = min(ransac.overlap_a, ransac.overlap_b)
         caption_bar_diff = (
-            _strip_has_text_bar(rgb_a, ransac.unmapped_top_a, ransac.unmapped_bottom_a)
-            or _strip_has_text_bar(rgb_b, ransac.unmapped_top_b, ransac.unmapped_bottom_b)
-            or (rec_a.has_caption_bar != rec_b.has_caption_bar and unmapped_max >= 0.06)
+            _strip_has_text_bar(
+                rgb_a, ransac.unmapped_top_a, ransac.unmapped_bottom_a, side_unmapped_a
+            )
+            or _strip_has_text_bar(
+                rgb_b, ransac.unmapped_top_b, ransac.unmapped_bottom_b, side_unmapped_b
+            )
+            or (
+                rec_a.has_caption_bar != rec_b.has_caption_bar
+                and max(
+                    ransac.unmapped_top_a,
+                    ransac.unmapped_bottom_a,
+                    ransac.unmapped_top_b,
+                    ransac.unmapped_bottom_b,
+                )
+                >= 0.06
+                and max(side_unmapped_a, side_unmapped_b) < 0.04
+            )
         )
 
         strong_ransac = (
@@ -704,6 +806,7 @@ def verify_pair_cpu(
                 caption_bar_diff=caption_bar_diff,
                 unmapped_strip_ratio=unmapped_max,
                 is_manga=is_manga,
+                min_overlap=min_overlap,
             )
             # Boost confidence slightly when RANSAC has abundant well-spread inliers
             if ransac.inliers >= 30 and ransac.inlier_bbox_coverage >= 0.18:
@@ -771,8 +874,13 @@ def verify_pair_cpu(
             )
         ):
             borderline_direct = True
-    elif candidate.source == "dl_embedding" or (
-        candidate.min_hamming is not None and candidate.min_hamming <= 7
+    elif (
+        (
+            candidate.source == "dl_embedding"
+            or (candidate.min_hamming is not None and candidate.min_hamming <= 7)
+        )
+        and rec_a.entropy >= 1.0
+        and rec_b.entropy >= 1.0
     ):
         borderline_direct = True
 

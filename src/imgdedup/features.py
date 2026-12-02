@@ -109,8 +109,10 @@ def detect_caption_bars(rgb: np.ndarray) -> tuple[int, int, bool]:
         b_edge = float(black_mask[edge_slice].mean())
         if w_edge >= 0.80:
             bg_mask = white_mask
+            is_white_bar = True
         elif b_edge >= 0.80:
             bg_mask = black_mask
+            is_white_bar = False
         else:
             return 0
 
@@ -142,27 +144,44 @@ def detect_caption_bars(rgb: np.ndarray) -> tuple[int, int, bool]:
         if last_bar_len < min_bar:
             return 0
 
-        # Verify the bar region itself is predominantly background, while the
-        # remaining body is NOT the same flat background (avoids chopping manga pages!).
+        # Verify the bar region itself is predominantly background with actual text ink,
+        # separated from a visually distinct body by a real horizontal seam across the width
+        # (avoids chopping illustrations on white/black backgrounds or flat UI headers).
         if from_top:
             bar_region = bg_mask[:last_bar_len]
+            bar_gray = gray[:last_bar_len]
             body_region = bg_mask[last_bar_len:]
+            after_band = bg_mask[last_bar_len : min(h, last_bar_len + 4)]
             border_prev = gray[max(0, last_bar_len - 2)].astype(np.float32)
-            border_next = gray[min(h - 1, last_bar_len + 1)].astype(np.float32)
+            border_next = gray[min(h - 1, last_bar_len + 2)].astype(np.float32)
         else:
             bar_region = bg_mask[h - last_bar_len :]
+            bar_gray = gray[h - last_bar_len :]
             body_region = bg_mask[: h - last_bar_len]
-            border_prev = gray[min(h - 1, h - last_bar_len + 1)].astype(np.float32)
+            after_band = bg_mask[max(0, h - last_bar_len - 4) : h - last_bar_len]
+            border_prev = gray[min(h - 1, h - last_bar_len + 2)].astype(np.float32)
             border_next = gray[max(0, h - last_bar_len - 2)].astype(np.float32)
 
         bar_bg_frac = float(bar_region.mean())
         body_bg_frac = float(body_region.mean()) if body_region.size else 1.0
-        border_jump = float(np.abs(border_prev - border_next).mean())
+        after_bg_frac = float(after_band.mean()) if after_band.size else 1.0
+        seam_diff = np.abs(border_prev - border_next)
+        border_jump = float(seam_diff.mean())
+        seam_frac = float((seam_diff >= 18.0).mean())
+        ink_frac = float(
+            ((bar_gray <= 120) if is_white_bar else (bar_gray >= 135)).mean()
+        )
 
         if bar_bg_frac < 0.68:
             return 0
+        # Require actual high-contrast text ink inside the bar (rejects blank margins)
+        if ink_frac < 0.015:
+            return 0
         # Body must be visually distinct from the bar background
         if body_bg_frac > 0.52:
+            return 0
+        # Require a genuine horizontal seam spanning most of the image width
+        if seam_frac < 0.50 or after_bg_frac > 0.45:
             return 0
         if (bar_bg_frac - body_bg_frac) < 0.25 and border_jump < 22.0:
             return 0
@@ -215,7 +234,9 @@ def extract_features(rgb: np.ndarray) -> ExtractedFeatures:
     block_stds = blocks.std(axis=1)
     flat_ratio = float((block_stds < 5.5).mean())
 
-    bimodal_bw = float(((gray <= 40) | (gray >= 215)).mean())
+    dark_frac = float((gray <= 40).mean())
+    white_frac = float((gray >= 215).mean())
+    bimodal_bw = dark_frac + white_frac
     edges = cv2.Canny(small, 60, 160)
     edge_density = float((edges > 0).mean())
 
@@ -226,8 +247,8 @@ def extract_features(rgb: np.ndarray) -> ExtractedFeatures:
     phash_full = compute_phash(gray)
     dhash_full = compute_dhash(gray)
 
-    # Center crop (removes top/bottom 16% and left/right 10%)
-    y0, y1 = int(h * 0.16), max(int(h * 0.16) + 8, int(h * 0.84))
+    # Center crop (removes top/bottom 12% and left/right 10% — skips border overlays and matches ~20% crops)
+    y0, y1 = int(h * 0.12), max(int(h * 0.12) + 8, int(h * 0.88))
     x0, x1 = int(w * 0.10), max(int(w * 0.10) + 8, int(w * 0.90))
     center_crop = gray[y0:min(h, y1), x0:min(w, x1)]
     phash_center = compute_phash(center_crop)
@@ -242,11 +263,27 @@ def extract_features(rgb: np.ndarray) -> ExtractedFeatures:
     phash_edge = compute_edge_phash(gray)
 
     # Classify profile
+    is_manga_like = (
+        is_monochrome
+        and white_frac >= 0.18
+        and dark_frac >= 0.04
+        and flat_ratio < 0.78
+        and (
+            (bimodal_bw >= 0.55 and edge_density >= 0.04)
+            or (bimodal_bw >= 0.35 and edge_density >= 0.20)
+        )
+    )
+    is_screenshot_like = (flat_ratio >= 0.75 and entropy < 4.5) or (
+        entropy < 4.2
+        and (white_frac >= 0.75 or dark_frac >= 0.75)
+        and edge_density <= 0.15
+    )
+
     if has_caption_bar:
         profile = ImageProfile.MEME
-    elif is_monochrome and bimodal_bw >= 0.58 and edge_density >= 0.04 and flat_ratio < 0.78:
+    elif is_manga_like:
         profile = ImageProfile.MANGA
-    elif flat_ratio >= 0.75 and entropy < 4.5:
+    elif is_screenshot_like:
         profile = ImageProfile.SCREENSHOT
     else:
         profile = ImageProfile.PHOTO

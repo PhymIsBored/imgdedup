@@ -393,7 +393,7 @@ class DedupDB:
             FROM group_members gm
             JOIN images i ON i.id = gm.image_id
             LEFT JOIN review_flags rf ON rf.image_id = gm.image_id
-            ORDER BY gm.group_id ASC, gm.recommended_keep DESC, i.width * i.height DESC, i.path ASC
+            ORDER BY gm.group_id ASC, i.width * i.height DESC, i.file_size DESC, i.path ASC
             """
         ).fetchall()
 
@@ -526,10 +526,10 @@ class DedupDB:
         for members in by_hash.values():
             if len(members) < 2:
                 continue
-            # Keep the recommended member if present, else shortest path
+            # All copies are byte-identical; keep shortest path deterministically
             ordered = sorted(
                 members,
-                key=lambda x: (not x.recommended_keep, len(x.image.path), x.image.path),
+                key=lambda x: (len(x.image.path), x.image.path),
             )
             keeper = ordered[0]
             assert keeper.image.id is not None
@@ -575,6 +575,31 @@ class DedupDB:
             "last_dl_backend": self.get_meta("last_dl_backend", "off"),
         }
 
+    def backup_to(self, dest_path: Path | str) -> Path:
+        """Write a self-contained SQLite snapshot of this database using SQLite online backup.
+
+        The exported file can be passed directly back via `--db <dest_path>`.
+        """
+        dest = Path(dest_path).expanduser().resolve()
+        if dest == self.db_path:
+            self.conn.commit()
+            return dest
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        self.conn.commit()
+        if dest.exists():
+            dest.unlink()
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(f"{dest}{suffix}")
+            if sidecar.exists():
+                sidecar.unlink()
+        dst_conn = sqlite3.connect(str(dest))
+        try:
+            self.conn.backup(dst_conn)
+            dst_conn.commit()
+        finally:
+            dst_conn.close()
+        return dest
+
     def export_dict(self) -> dict[str, Any]:
         """Serialize the full scan and review state to a JSON-compatible dictionary."""
         groups = self.get_groups()
@@ -600,7 +625,6 @@ class DedupDB:
                             "has_caption_bar": m.image.has_caption_bar,
                             "content_hash": m.image.content_hash,
                             "status": m.status.value,
-                            "recommended_keep": m.recommended_keep,
                             "best_match_type": (
                                 m.best_match_type.value if m.best_match_type else None
                             ),

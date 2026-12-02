@@ -1,6 +1,13 @@
 {
   description = "imgdedup — Multi-path duplicate & text-edited image detector (CLI/TUI)";
 
+  nixConfig = {
+    extra-substituters = [ "https://cache.nixos-cuda.org" ];
+    extra-trusted-public-keys = [
+      "cache.nixos-cuda.org:74DUi4Ye579gUqzH4ziL9IyiJBlDpMRn9MBN8oNan9M="
+    ];
+  };
+
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
   };
@@ -43,6 +50,24 @@
         ps: with ps; [
           pytest
         ];
+
+      mkCudaPython =
+        system:
+        let
+          pkgsCuda = import nixpkgs {
+            inherit system;
+            config.allowUnfree = true;
+          };
+        in
+        pkgsCuda.python3.override {
+          packageOverrides = _final: prev: {
+            # Prebuilt PyTorch CUDA wheels (CUDA 13.2, supports RTX 50-series Blackwell sm_120)
+            torch = prev.torch-bin;
+            torchvision = prev.torchvision-bin;
+            # timm's torch.compile/inductor optimizer tests fail inside the Nix sandbox with CUDA torch
+            timm = prev.timm.overridePythonAttrs { doCheck = false; };
+          };
+        };
     in
     {
       packages = forAllSystems (
@@ -54,23 +79,38 @@
           mkImgdedup =
             {
               withDL ? false,
+              withCuda ? false,
+              pySet ? py,
             }:
-            py.buildPythonApplication {
-              pname = if withDL then "imgdedup-dl" else "imgdedup";
+            pySet.buildPythonApplication {
+              pname =
+                if withCuda then
+                  "imgdedup-dl-cuda"
+                else if withDL then
+                  "imgdedup-dl"
+                else
+                  "imgdedup";
               version = "0.1.0";
               pyproject = true;
               src = ./.;
 
-              build-system = [ py.setuptools ];
+              build-system = [ pySet.setuptools ];
 
               # nixpkgs ships opencv4 without PyPI's opencv-python-headless dist-info name
               pythonRemoveDeps = [ "opencv-python-headless" ];
 
               dependencies =
-                (basePythonDeps py)
-                ++ (if withDL then dlPythonDeps py else [ ]);
+                (basePythonDeps pySet)
+                ++ (if (withDL || withCuda) then dlPythonDeps pySet else [ ]);
 
-              nativeCheckInputs = devPythonDeps py;
+              makeWrapperArgs = nixpkgs.lib.optionals withCuda [
+                "--prefix"
+                "LD_LIBRARY_PATH"
+                ":"
+                "/run/opengl-driver/lib"
+              ];
+
+              nativeCheckInputs = devPythonDeps pySet;
               checkPhase = ''
                 pytest -q
               '';
@@ -85,6 +125,13 @@
           default = mkImgdedup { withDL = false; };
           dl = mkImgdedup { withDL = true; };
         }
+        // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          dl-cuda = mkImgdedup {
+            withDL = true;
+            withCuda = true;
+            pySet = (mkCudaPython system).pkgs;
+          };
+        }
       );
 
       devShells = forAllSystems (
@@ -97,33 +144,65 @@
           dlEnv = pkgs.python3.withPackages (
             ps: (basePythonDeps ps) ++ (dlPythonDeps ps) ++ (devPythonDeps ps)
           );
+          mkDevCli =
+            env:
+            pkgs.writeShellScriptBin "imgdedup" ''
+              exec "${env}/bin/python" -c "import sys; sys.argv[0] = 'imgdedup'; from imgdedup.cli import app; app()" "$@"
+            '';
         in
         {
           # Fast local CPU + CLI/TUI shell (no large PyTorch download)
           default = pkgs.mkShell {
             packages = [
               baseEnv
+              (mkDevCli baseEnv)
               pkgs.chafa
             ];
             shellHook = ''
               export PYTHONPATH="$PWD/src''${PYTHONPATH:+:$PYTHONPATH}"
-              echo "imgdedup devShell (CPU + TUI). Run: python -m imgdedup --help"
-              echo "Tip: use 'nix develop .#dl' for PyTorch/DINOv2/ONNX deep-learning verification."
+              echo "imgdedup devShell (CPU + TUI). Run: imgdedup -h"
+              echo "Tip: use 'nix develop .#dl' (CPU DL) or 'nix develop .#dl-cuda' (NVIDIA CUDA GPU)."
             '';
           };
 
-          # Full shell including PyTorch, timm (DINOv2), and ONNX Runtime
+          # Full CPU shell including PyTorch, timm (DINOv2), and ONNX Runtime
           dl = pkgs.mkShell {
             packages = [
               dlEnv
+              (mkDevCli dlEnv)
               pkgs.chafa
             ];
             shellHook = ''
               export PYTHONPATH="$PWD/src''${PYTHONPATH:+:$PYTHONPATH}"
-              echo "imgdedup devShell (CPU + Deep Learning: PyTorch/timm/ONNX + TUI)."
+              echo "imgdedup devShell (CPU + Deep Learning: PyTorch/timm/ONNX + TUI). Run: imgdedup -h"
             '';
           };
         }
+        // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") (
+          let
+            cudaPy = mkCudaPython system;
+            dlCudaEnv = cudaPy.withPackages (
+              ps: (basePythonDeps ps) ++ (dlPythonDeps ps) ++ (devPythonDeps ps)
+            );
+          in
+          {
+            # NVIDIA CUDA GPU shell (PyTorch CUDA 13.2 wheel — supports RTX 50-series Blackwell)
+            dl-cuda = pkgs.mkShell {
+              packages = [
+                dlCudaEnv
+                (mkDevCli dlCudaEnv)
+                pkgs.chafa
+              ];
+              shellHook = ''
+                export PYTHONPATH="$PWD/src''${PYTHONPATH:+:$PYTHONPATH}"
+                if [ -d /run/opengl-driver/lib ]; then
+                  export LD_LIBRARY_PATH="/run/opengl-driver/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+                fi
+                echo "imgdedup devShell (NVIDIA CUDA GPU + Deep Learning: PyTorch/timm/ONNX + TUI). Run: imgdedup -h"
+              '';
+            };
+          }
+        )
       );
     };
 }

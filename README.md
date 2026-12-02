@@ -24,69 +24,98 @@ Built for libraries containing:
 ```bash
 cd /home/finn/Projects/imgdedup
 
-# Fast CPU + TUI environment (lightweight)
+# Fast CPU + TUI environment (lightweight; exposes `imgdedup` on PATH)
 nix develop
 
-# Or full environment including PyTorch, timm (DINOv2), and ONNX Runtime
+# CPU + Deep Learning environment (PyTorch, timm DINOv2, ONNX Runtime)
 nix develop .#dl
+
+# NVIDIA CUDA GPU + Deep Learning environment (PyTorch CUDA 13.2 wheel, supports RTX 50-series)
+nix develop .#dl-cuda
 ```
+
+> **NixOS CUDA binary cache tip:** `flake.nix` includes `cache.nixos-cuda.org` via `nixConfig`. To download prebuilt CUDA packages (avoiding local `nccl`/`libnvshmem` builds), either pass `--accept-flake-config` (if your user is in `nix.settings.trusted-users`) or add `https://cache.nixos-cuda.org` (`cache.nixos-cuda.org:74DUi4Ye579gUqzH4ziL9IyiJBlDpMRn9MBN8oNan9M=`) to your NixOS `nix.settings`.
 
 You can also build and run directly via Nix:
 
 ```bash
-nix run . -- --help
-nix run .#dl -- scan ~/Pictures --dl auto
+nix run . -- -h
+nix run .#dl -- scan ~/Pictures --best
+nix run .#dl-cuda -- scan ~/Pictures --best-gpu
 ```
 
 ## Workflow: Scan → Review/Flag → Apply
 
-1. **Scan** a directory (caches fingerprints in `.imgdedup.db` for fast re-runs):
+1. **Scan** a directory (caches fingerprints in `~/.cache/imgdedup/imgdedup.db` by default; override globally with `imgdedup --db <path> <command>` or `IMGDEDUP_DB`):
    ```bash
-   python -m imgdedup scan ~/Pictures/memes ~/Pictures/manga
-   # Or tune explicitly:
-   python -m imgdedup scan ~/Pictures/manga --profile manga --dl auto
+   imgdedup scan ~/Pictures/memes ~/Pictures/manga
+
+   # Quality presets:
+   #   fast      — CPU-only
+   #   balanced  — CPU + DINOv2-small auto (default)
+   #   best      — DINOv2-base + DL recall + rotation + exhaustive<=250
+   #   best-gpu  — DINOv2-giant-reg4 on CUDA GPU (bf16 + batched recall) + rotation + exhaustive<=250
+   imgdedup scan ~/Pictures --quality fast
+   imgdedup scan ~/Pictures --best
+   imgdedup scan ~/Pictures --best-gpu
+
+   # Or tune individual flags explicitly (overrides preset):
+   imgdedup scan ~/Pictures/manga --profile manga --dl auto --dl-device cuda
+
+   # List Stage 4 DL models and compare trade-offs (--full opens in pager on TTY, --json for JSON):
+   imgdedup models
+   imgdedup models --full
+   imgdedup models --full --json
    ```
 2. **Review & Flag** interactively in the TUI (side-by-side preview + aligned red/blue diff heatmap showing edited text; automatically selects **Kitty graphics protocol → Sixel → Unicode half-block** fallback):
    ```bash
-   python -m imgdedup review
+   imgdedup review
    # Or override the terminal image renderer explicitly:
-   python -m imgdedup review --protocol kitty   # auto | kitty | sixel | halfblock
+   imgdedup review --protocol kitty   # auto | kitty | sixel | halfblock
    ```
    TUI shortcuts:
    - `Tab`: switch between Groups list and Files table
+   - `<number><Enter>`: Vim-style jump to entry `#` in the focused table (shown at the bottom of that pane; `Esc` cancels, `Backspace` edits)
    - `v`: cycle preview (`side-by-side` → `diff` heatmap → `details`)
    - `r`: cycle image renderer (`kitty` → `sixel` → `halfblock`)
    - `f`: cycle filter (`all` → `unreviewed` → `edited_text` → `exact` → `reencoded` → `flagged`)
-   - `d` / `k` / `u`: flag selected file `DELETE` / `KEEP` / clear
-   - `a`: keep `★` recommended file, flag rest of group for `DELETE`
+   - `s`: pin/unpin the currently selected image as the left comparison reference
+   - `d` / `k` / `u`: flag selected file `DELETE` / `KEEP` / clear (keeps cursor in place)
+   - `a`: keep currently selected file, flag rest of group for `DELETE`
    - `e`: auto-flag exact byte-identical duplicates in current group
    - `x`: dismiss entire group (keep all)
-   - `o`: open pair in external image viewer (`xdg-open`)
+   - `o`: open compared pair (left + right) in external image viewer (`xdg-open`)
+   - `O` (`Shift+O`): open only the single selected image in external image viewer (`xdg-open`)
    - `q`: quit (flags persist immediately in SQLite)
 
    Or flag from the CLI:
    ```bash
-   python -m imgdedup list
-   python -m imgdedup flag --auto-exact
-   python -m imgdedup status
+   imgdedup list
+   imgdedup flag --auto-exact
+   imgdedup status
    ```
 
 3. **Apply** flagged deletions (dry-run by default; reversible quarantine by default):
    ```bash
    # Preview what would happen (does not touch disk)
-   python -m imgdedup apply
+   imgdedup apply
 
    # Move flagged files to reversible quarantine + write undo manifest
-   python -m imgdedup apply --execute
+   imgdedup apply --execute
 
    # Restore quarantined files if you change your mind
-   python -m imgdedup undo _imgdedup_quarantine/undo_manifest_<timestamp>.json
+   imgdedup undo _imgdedup_quarantine/undo_manifest_<timestamp>.json
 
    # Or permanently delete instead of quarantine
-   python -m imgdedup apply --execute --permanent
+   imgdedup apply --execute --permanent
    ```
 
-4. **Export** full JSON (groups, verification evidence, and review flags):
+4. **Export** the active state database (selected via global `--db`) as a reloadable SQLite snapshot or a JSON report:
    ```bash
-   python -m imgdedup export -o report.json
+   # Reloadable SQLite snapshot (pass straight back via global --db)
+   imgdedup export -o backup.db
+   imgdedup --db backup.db review
+
+   # Full JSON report (groups, verification evidence, and review flags)
+   imgdedup export -o report.json
    ```

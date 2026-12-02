@@ -69,21 +69,16 @@ def _index_single_image(path: Path, size: int, mtime_ns: int) -> ImageRecord | N
         return None
 
 
-def _keep_rank(rec: ImageRecord) -> tuple[int, int, int, int, int, str]:
-    """Ranking tuple for recommending the best base image to keep (higher is better, path tie-break)."""
-    no_bar = 1 if not rec.has_caption_bar else 0
-    is_lossless = 1 if rec.img_format.upper() in _LOSSLESS_FORMATS else 0
-    pixels = rec.pixel_count
-    fsize = rec.file_size
-    # Shorter path preferred on tie
-    return (no_bar, pixels, is_lossless, fsize, -len(rec.path), rec.path)
+def _member_sort_key(rec: ImageRecord) -> tuple[int, int, str]:
+    """Deterministic, neutral display ordering for group members (highest resolution/size first)."""
+    return (-rec.pixel_count, -rec.file_size, rec.path)
 
 
 def _cluster_pairs(
     records_by_id: dict[int, ImageRecord],
     pairs: list[MatchPairRecord],
 ) -> list[DuplicateGroup]:
-    """Cluster verified pairs into connected duplicate groups with smart keep recommendations."""
+    """Cluster verified pairs into connected duplicate groups."""
     if not pairs:
         return []
 
@@ -148,9 +143,6 @@ def _cluster_pairs(
         if len(node_recs) < 2:
             continue
 
-        # Pick single recommended keeper
-        keeper = max(node_recs, key=_keep_rank)
-
         # Determine each member's strongest edge inside the group
         best_edge_by_id: dict[int, MatchPairRecord] = {}
         for p in gpairs:
@@ -160,14 +152,14 @@ def _cluster_pairs(
                     best_edge_by_id[endpoint] = p
 
         members: list[GroupMember] = []
-        for rec in sorted(node_recs, key=_keep_rank, reverse=True):
+        for rec in sorted(node_recs, key=_member_sort_key):
             assert rec.id is not None
             edge = best_edge_by_id.get(rec.id)
             members.append(
                 GroupMember(
                     image=rec,
                     status=ReviewStatus.UNREVIEWED,
-                    recommended_keep=(rec.id == keeper.id),
+                    recommended_keep=False,
                     best_match_type=edge.match_type if edge else primary_type,
                     best_confidence=edge.confidence if edge else max_conf,
                     verification_path=edge.verification_path if edge else "",
@@ -211,6 +203,7 @@ def run_scan(
     dl_mode: DLMode = DLMode.AUTO,
     dl_recall: bool = False,
     dl_model: str = DEFAULT_DINOV2_MODEL,
+    dl_device: str | None = None,
     onnx_model: Path | None = None,
     allow_rotation: bool = False,
     exhaustive: bool = False,
@@ -331,7 +324,7 @@ def run_scan(
             canonical_records.append(rec)
 
     for content_hash, recs in by_hash.items():
-        ordered = sorted(recs, key=_keep_rank, reverse=True)
+        ordered = sorted(recs, key=lambda r: (len(r.path), r.path))
         rep = ordered[0]
         canonical_records.append(rep)
         assert rep.id is not None
@@ -344,7 +337,7 @@ def run_scan(
                 match_type=MatchType.EXACT,
                 confidence=1.0,
                 verification_path="exact_hash",
-                details={"content_hash": content_hash, "file_size": rec.file_size},
+                details={"content_hash": content_hash, "file_size": rep.file_size},
             )
             stats.exact_pairs += 1
 
@@ -374,9 +367,9 @@ def run_scan(
     # ------------------------------------------------------------------
     embedder: DLEmbedder | None = None
     if dl_mode != DLMode.OFF:
-        avail, backend_label = dl_backend_status(onnx_model)
+        avail, backend_label = dl_backend_status(onnx_model, model_name=dl_model)
         if avail:
-            embedder = DLEmbedder(model_name=dl_model, onnx_model=onnx_model)
+            embedder = DLEmbedder(model_name=dl_model, onnx_model=onnx_model, device=dl_device)
             stats.dl_backend_used = backend_label
         else:
             stats.dl_backend_used = "unavailable (install dl extra / nix develop .#dl)"
@@ -385,22 +378,30 @@ def run_scan(
         # Ensure embedder is loaded so backend_id is resolved for cache key
         embedder._ensure_loaded()
         model_key = embedder.backend_id
-        stats.dl_backend_used = model_key
+        stats.dl_backend_used = embedder.display_backend
 
         canon_ids = [int(r.id) for r in canonical_records if r.id is not None]
         cached_embs = db.get_dl_embeddings(canon_ids, model_key)
         missing_recs = [r for r in canonical_records if r.id not in cached_embs]
 
         _report("Computing DL embeddings", 0, len(missing_recs))
-        for idx, rec in enumerate(missing_recs, start=1):
-            assert rec.id is not None
-            try:
-                bundle = embedder.embed_path(rec.path, with_patches=False)
-                cached_embs[rec.id] = bundle.global_emb
-                db.upsert_dl_embedding(rec.id, model_key, bundle.global_emb)
-            except Exception:
-                pass
-            _report("Computing DL embeddings", idx, len(missing_recs))
+        batch_size = 16 if embedder.is_gpu else 4
+        done = 0
+        for start in range(0, len(missing_recs), batch_size):
+            chunk = missing_recs[start : start + batch_size]
+            bundles = embedder.embed_paths_batch(
+                [r.path for r in chunk],
+                with_patches=False,
+                batch_size=batch_size,
+            )
+            for rec in chunk:
+                assert rec.id is not None
+                bundle = bundles.get(rec.path)
+                if bundle is not None:
+                    cached_embs[rec.id] = bundle.global_emb
+                    db.upsert_dl_embedding(rec.id, model_key, bundle.global_emb)
+            done += len(chunk)
+            _report("Computing DL embeddings", done, len(missing_recs))
         if missing_recs:
             db.commit()
 
@@ -506,6 +507,8 @@ def run_scan(
                     del verified_pairs[key]
 
             _report("Verifying uncertain pairs (DL)", idx, len(to_escalate))
+        if embedder.display_backend:
+            stats.dl_backend_used = embedder.display_backend
 
     # ------------------------------------------------------------------
     # 5. Stage 5: Cluster into Duplicate Groups & Save to SQLite

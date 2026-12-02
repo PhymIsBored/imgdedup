@@ -5,8 +5,11 @@ from __future__ import annotations
 import importlib.util
 import math
 import sys
+import threading
+from collections import OrderedDict
 from enum import Enum
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -109,9 +112,137 @@ def detect_image_protocol(
     return ImageProtocol.HALFBLOCK
 
 
-def load_preview_pil(path: str | Path, *, max_dim: int = 1200) -> PILImage.Image:
-    """Decode an image via `load_image_rgb` (EXIF/JXL/HEIF/alpha safe) as a PIL RGB Image."""
-    rgb, _, _, _ = load_image_rgb(path, max_dim=max_dim)
+DEFAULT_PREVIEW_MAX_DIM = 900
+DEFAULT_DIFF_MAX_DIM = 720
+
+_CACHE_LOCK = threading.Lock()
+_RGB_CACHE: OrderedDict[tuple[str, int, int], np.ndarray] = OrderedDict()
+_DIFF_CACHE: OrderedDict[tuple[str, int, str, int, int], tuple[np.ndarray, str]] = OrderedDict()
+_IN_FLIGHT_RGB: dict[tuple[str, int, int], threading.Event] = {}
+_RGB_CACHE_MAX = 48
+_DIFF_CACHE_MAX = 24
+DEFAULT_HALFBLOCK_MAX_DIM = 512
+
+
+def clear_preview_caches() -> None:
+    """Clear in-memory decoded preview & diff caches."""
+    with _CACHE_LOCK:
+        _RGB_CACHE.clear()
+        _DIFF_CACHE.clear()
+
+
+def _path_cache_id(path: str | Path) -> tuple[str, int]:
+    p = Path(path).expanduser().resolve()
+    try:
+        mtime_ns = p.stat().st_mtime_ns
+    except OSError:
+        mtime_ns = 0
+    return str(p), mtime_ns
+
+
+def _resize_max_dim(rgb: np.ndarray, max_dim: int) -> np.ndarray:
+    h, w = rgb.shape[:2]
+    if max(h, w) <= max_dim:
+        return rgb
+    scale = max_dim / max(h, w, 1)
+    nw = max(1, int(round(w * scale)))
+    nh = max(1, int(round(h * scale)))
+    return cv2.resize(rgb, (nw, nh), interpolation=cv2.INTER_AREA)
+
+
+def is_preview_cached(path: str | Path, *, max_dim: int = DEFAULT_PREVIEW_MAX_DIM) -> bool:
+    """Return True if a usable decoded preview for `path` is already warm in the LRU cache."""
+    p_str, mtime_ns = _path_cache_id(path)
+    with _CACHE_LOCK:
+        if (p_str, mtime_ns, max_dim) in _RGB_CACHE:
+            return True
+        return any(
+            k_path == p_str and k_mtime == mtime_ns and k_dim >= max_dim
+            for (k_path, k_mtime, k_dim) in _RGB_CACHE
+        )
+
+
+def is_diff_cached(
+    path_a: str | Path,
+    path_b: str | Path,
+    *,
+    max_dim: int = DEFAULT_DIFF_MAX_DIM,
+) -> bool:
+    """Return True if the diff overlay for (path_a, path_b) is already warm in the LRU cache."""
+    pa, ma = _path_cache_id(path_a)
+    pb, mb = _path_cache_id(path_b)
+    with _CACHE_LOCK:
+        return (pa, ma, pb, mb, max_dim) in _DIFF_CACHE
+
+
+def load_cached_rgb(path: str | Path, *, max_dim: int = DEFAULT_PREVIEW_MAX_DIM) -> np.ndarray:
+    """Load an RGB preview array with thread-safe LRU caching, in-flight dedup, and downscale reuse."""
+    p_str, mtime_ns = _path_cache_id(path)
+    exact_key = (p_str, mtime_ns, max_dim)
+
+    while True:
+        wait_event: threading.Event | None = None
+        base_rgb: np.ndarray | None = None
+        own_event: threading.Event | None = None
+
+        with _CACHE_LOCK:
+            cached = _RGB_CACHE.get(exact_key)
+            if cached is not None:
+                _RGB_CACHE.move_to_end(exact_key)
+                return cached
+
+            # Reuse any larger cached decode of the same file instead of hitting disk again
+            larger_key = None
+            larger_dim = None
+            for key in _RGB_CACHE:
+                if key[0] == p_str and key[1] == mtime_ns and key[2] > max_dim:
+                    if larger_dim is None or key[2] < larger_dim:
+                        larger_dim = key[2]
+                        larger_key = key
+            if larger_key is not None:
+                base_rgb = _RGB_CACHE[larger_key]
+                _RGB_CACHE.move_to_end(larger_key)
+            else:
+                # If another thread is already decoding this file at >= max_dim, wait for it
+                for ikey, ev in _IN_FLIGHT_RGB.items():
+                    if ikey[0] == p_str and ikey[1] == mtime_ns and ikey[2] >= max_dim:
+                        wait_event = ev
+                        break
+                if wait_event is None:
+                    own_event = threading.Event()
+                    _IN_FLIGHT_RGB[exact_key] = own_event
+
+        if wait_event is not None:
+            wait_event.wait()
+            continue
+
+        if base_rgb is not None:
+            rgb = _resize_max_dim(base_rgb, max_dim)
+            with _CACHE_LOCK:
+                _RGB_CACHE[exact_key] = rgb
+                _RGB_CACHE.move_to_end(exact_key)
+                while len(_RGB_CACHE) > _RGB_CACHE_MAX:
+                    _RGB_CACHE.popitem(last=False)
+            return rgb
+
+        try:
+            rgb, _, _, _ = load_image_rgb(p_str, max_dim=max_dim)
+            with _CACHE_LOCK:
+                _RGB_CACHE[exact_key] = rgb
+                _RGB_CACHE.move_to_end(exact_key)
+                while len(_RGB_CACHE) > _RGB_CACHE_MAX:
+                    _RGB_CACHE.popitem(last=False)
+            return rgb
+        finally:
+            if own_event is not None:
+                with _CACHE_LOCK:
+                    _IN_FLIGHT_RGB.pop(exact_key, None)
+                own_event.set()
+
+
+def load_preview_pil(path: str | Path, *, max_dim: int = DEFAULT_PREVIEW_MAX_DIM) -> PILImage.Image:
+    """Decode an image via `load_cached_rgb` (EXIF/JXL/HEIF/alpha safe) as a PIL RGB Image."""
+    rgb = load_cached_rgb(path, max_dim=max_dim)
     return PILImage.fromarray(rgb, mode="RGB")
 
 
@@ -183,8 +314,8 @@ def render_side_by_side(
     rows: int = 20,
 ) -> Text:
     """Render two images side-by-side in terminal half-block truecolor."""
-    rgb_a, _, _, _ = load_image_rgb(path_a, max_dim=480)
-    rgb_b, _, _, _ = load_image_rgb(path_b, max_dim=480)
+    rgb_a = load_cached_rgb(path_a, max_dim=DEFAULT_HALFBLOCK_MAX_DIM)
+    rgb_b = load_cached_rgb(path_b, max_dim=DEFAULT_HALFBLOCK_MAX_DIM)
 
     gap = 3
     pane_cols = max(12, (cols - gap) // 2)
@@ -203,7 +334,7 @@ def render_single_preview(
     rows: int = 20,
 ) -> Text:
     """Render a single image in terminal half-block truecolor."""
-    rgb, _, _, _ = load_image_rgb(path, max_dim=480)
+    rgb = load_cached_rgb(path, max_dim=DEFAULT_HALFBLOCK_MAX_DIM)
     fitted = _fit_rgb(rgb, cols, rows * 2)
     return rgb_to_halfblock_text(fitted)
 
@@ -212,14 +343,24 @@ def build_diff_overlay_rgb(
     path_a: str | Path,
     path_b: str | Path,
     *,
-    max_dim: int = 640,
+    max_dim: int = DEFAULT_DIFF_MAX_DIM,
 ) -> tuple[np.ndarray, str]:
     """Align image B onto image A and highlight differing regions (e.g. edited text) in red.
 
-    Returns (overlay_rgb, alignment_note).
+    Returns (overlay_rgb, alignment_note). Results are cached in an in-memory LRU cache.
     """
-    rgb_a, _, _, _ = load_image_rgb(path_a, max_dim=max_dim)
-    rgb_b, _, _, _ = load_image_rgb(path_b, max_dim=max_dim)
+    pa, ma = _path_cache_id(path_a)
+    pb, mb = _path_cache_id(path_b)
+    diff_key = (pa, ma, pb, mb, max_dim)
+
+    with _CACHE_LOCK:
+        cached = _DIFF_CACHE.get(diff_key)
+        if cached is not None:
+            _DIFF_CACHE.move_to_end(diff_key)
+            return cached
+
+    rgb_a = load_cached_rgb(path_a, max_dim=max_dim)
+    rgb_b = load_cached_rgb(path_b, max_dim=max_dim)
 
     ha, wa = rgb_a.shape[:2]
     hb, wb = rgb_b.shape[:2]
@@ -228,20 +369,37 @@ def build_diff_overlay_rgb(
     valid_mask = np.ones((ha, wa), dtype=bool)
     note = "direct resize alignment"
 
-    if ar_diff >= 0.06:
-        ransac = align_pair_ransac(rgb_a, rgb_b, prefer_sift=True)
-        if ransac.success and ransac.warped_b is not None and ransac.valid_mask is not None:
-            aligned_b = ransac.warped_b
-            valid_mask = ransac.valid_mask
-            note = f"RANSAC ({ransac.detector}, {ransac.inliers} inliers)"
-        else:
-            aligned_b = cv2.resize(rgb_b, (wa, ha), interpolation=cv2.INTER_AREA)
-    else:
-        aligned_b = cv2.resize(rgb_b, (wa, ha), interpolation=cv2.INTER_AREA)
-
     blur_a = cv2.GaussianBlur(rgb_a, (3, 3), 0).astype(np.float32)
-    blur_b = cv2.GaussianBlur(aligned_b, (3, 3), 0).astype(np.float32)
-    diff = np.abs(blur_a - blur_b).mean(axis=2)
+    direct_b = cv2.resize(rgb_b, (wa, ha), interpolation=cv2.INTER_AREA)
+    direct_diff = np.abs(
+        blur_a - cv2.GaussianBlur(direct_b, (3, 3), 0).astype(np.float32)
+    ).mean(axis=2)
+
+    # Use RANSAC alignment for aspect-ratio mismatches (caption bars, asymmetric crops)
+    # AND for aspect-preserving crops where direct resize produces widespread misalignment.
+    direct_misaligned = float((direct_diff > 28.0).mean()) > 0.12
+    aligned_b = direct_b
+    diff = direct_diff
+
+    if ar_diff >= 0.06 or direct_misaligned:
+        ransac = align_pair_ransac(rgb_a, rgb_b, prefer_sift=True)
+        if (
+            ransac.success
+            and ransac.warped_b is not None
+            and ransac.valid_mask is not None
+            and min(ransac.overlap_a, ransac.overlap_b) >= 0.25
+        ):
+            warped_diff = np.abs(
+                blur_a - cv2.GaussianBlur(ransac.warped_b, (3, 3), 0).astype(np.float32)
+            ).mean(axis=2)
+            # Adopt RANSAC alignment when aspect ratio differs or when it reduces overlap diff
+            if ar_diff >= 0.06 or float(np.median(warped_diff[ransac.valid_mask])) < float(
+                np.median(direct_diff[ransac.valid_mask])
+            ):
+                aligned_b = ransac.warped_b
+                valid_mask = ransac.valid_mask
+                diff = warped_diff
+                note = f"RANSAC ({ransac.detector}, {ransac.inliers} inliers)"
 
     # Dimmed grayscale base so red diff highlights pop unmistakably
     gray_a = cv2.cvtColor(rgb_a, cv2.COLOR_RGB2GRAY)
@@ -254,22 +412,36 @@ def build_diff_overlay_rgb(
         base[unmapped, 1] = base[unmapped, 1] * 0.5 + 90
         base[unmapped, 2] = np.minimum(255.0, base[unmapped, 2] * 0.6 + 150)
 
+    # Erode interior warp-boundary pixels for the red heatmap so cv2.warpAffine's
+    # black border cannot create a spurious red fringe around the cyan crop region.
+    if unmapped.any():
+        padded_mask = np.pad(valid_mask.astype(np.uint8), 2, mode="constant", constant_values=1)
+        heat_mask = cv2.erode(padded_mask, np.ones((5, 5), dtype=np.uint8))[2:-2, 2:-2] > 0
+    else:
+        heat_mask = valid_mask
+
     # Strong pixel diffs (edited text / overlays) highlighted in vivid red/magenta
     heat = np.clip((diff - 22.0) / 70.0, 0.0, 1.0)
-    heat[~valid_mask] = 0.0
+    heat[~heat_mask] = 0.0
     overlay = base.copy()
     overlay[:, :, 0] = np.clip(base[:, :, 0] * (1.0 - heat) + 255.0 * heat, 0, 255)
     overlay[:, :, 1] = np.clip(base[:, :, 1] * (1.0 - heat) + 35.0 * heat, 0, 255)
     overlay[:, :, 2] = np.clip(base[:, :, 2] * (1.0 - heat) + 95.0 * heat, 0, 255)
 
-    return overlay.astype(np.uint8), note
+    result = (overlay.astype(np.uint8), note)
+    with _CACHE_LOCK:
+        _DIFF_CACHE[diff_key] = result
+        _DIFF_CACHE.move_to_end(diff_key)
+        while len(_DIFF_CACHE) > _DIFF_CACHE_MAX:
+            _DIFF_CACHE.popitem(last=False)
+    return result
 
 
 def build_diff_overlay_pil(
     path_a: str | Path,
     path_b: str | Path,
     *,
-    max_dim: int = 800,
+    max_dim: int = DEFAULT_DIFF_MAX_DIM,
 ) -> tuple[PILImage.Image, str]:
     """Return the aligned diff-heatmap overlay as a PIL RGB Image."""
     overlay, note = build_diff_overlay_rgb(path_a, path_b, max_dim=max_dim)
@@ -284,8 +456,8 @@ def render_diff_preview(
     rows: int = 20,
 ) -> tuple[Text, str]:
     """Render reference image on the left and diff-heatmap overlay on the right (half-block)."""
-    rgb_a, _, _, _ = load_image_rgb(path_a, max_dim=480)
-    diff_rgb, note = build_diff_overlay_rgb(path_a, path_b, max_dim=512)
+    rgb_a = load_cached_rgb(path_a, max_dim=DEFAULT_HALFBLOCK_MAX_DIM)
+    diff_rgb, note = build_diff_overlay_rgb(path_a, path_b, max_dim=DEFAULT_HALFBLOCK_MAX_DIM)
 
     gap = 3
     pane_cols = max(12, (cols - gap) // 2)
@@ -295,3 +467,105 @@ def render_diff_preview(
     fd = _fit_rgb(diff_rgb, pane_cols, pane_px_rows)
     combined = _compose_side_by_side(fa, fd, gap=gap)
     return rgb_to_halfblock_text(combined), note
+
+
+def sanitize_sixel_for_foot(sixel_data: str) -> str:
+    """Fix Sixel padding artifacts in strict VT340 terminals like `foot`.
+
+    `textual-image` emits `P2=0` (fill unset background bits with Color Register #0, which is
+    the image's most frequent color — often white or grey) and appends a trailing `-` graphics
+    newline right before ST (`\\x1b\\\\`). Together these cause `foot` to paint a white/grey bar
+    underneath images whenever height % 6 != 0 or at the trailing band.
+
+    Switching to `P2=1` (transparent unset bits — safe because pass 0 sets all real pixel bits
+    across every opaque column) and stripping the trailing `-` eliminates the bar cleanly.
+    """
+    if sixel_data.startswith("\x1bP0;0;0q"):
+        sixel_data = "\x1bP0;1;0q" + sixel_data[8:]
+    if sixel_data.endswith("-\x1b\\"):
+        sixel_data = sixel_data[:-3] + "\x1b\\"
+    return sixel_data
+
+
+_FOOT_SAFE_SIXEL_CLS: Any = None
+
+
+def get_foot_safe_sixel_widget_class() -> Any:
+    """Return a SixelImage subclass that sanitizes Sixel streams for `foot`."""
+    global _FOOT_SAFE_SIXEL_CLS
+    if _FOOT_SAFE_SIXEL_CLS is not None:
+        return _FOOT_SAFE_SIXEL_CLS
+
+    from textual.app import ComposeResult
+    from textual_image.widget.sixel import Image as SixelImage
+    from textual_image.widget.sixel import _ImageSixelImpl
+
+    class _FootSafeSixelImpl(_ImageSixelImpl):
+        def _image_to_sixels(
+            self,
+            image: PILImage.Image,
+            sixel_options: Any = None,
+            background: Any = None,
+        ) -> str:
+            raw = super()._image_to_sixels(image, sixel_options, background)
+            return sanitize_sixel_for_foot(raw)
+
+    class FootSafeSixelImage(SixelImage, Renderable=SixelImage._Renderable):
+        def compose(self) -> ComposeResult:
+            yield _FootSafeSixelImpl(self.image, self._sixel_options)
+
+    _FOOT_SAFE_SIXEL_CLS = FootSafeSixelImage
+    return FootSafeSixelImage
+
+
+def compose_side_by_side_pil(
+    pil_left: PILImage.Image,
+    pil_right: PILImage.Image,
+    *,
+    gap: int = 16,
+    bg_rgb: tuple[int, int, int] = (24, 24, 28),
+    divider_rgb: tuple[int, int, int] = (85, 85, 95),
+    max_slot_w: int = 780,
+    max_slot_h: int = 780,
+) -> PILImage.Image:
+    """Compose two PIL images into one balanced side-by-side RGB image for atomic Sixel rendering."""
+
+    def _fit(im: PILImage.Image, mw: int, mh: int, *, allow_upscale: bool = False) -> PILImage.Image:
+        rgb = im if im.mode == "RGB" else im.convert("RGB")
+        scale = min(mw / max(rgb.width, 1), mh / max(rgb.height, 1))
+        if not allow_upscale:
+            scale = min(1.0, scale)
+        if abs(scale - 1.0) > 1e-3:
+            nw = max(1, int(round(rgb.width * scale)))
+            nh = max(1, int(round(rgb.height * scale)))
+            return rgb.resize((nw, nh), PILImage.Resampling.LANCZOS)
+        return rgb
+
+    fl = _fit(pil_left, max_slot_w, max_slot_h)
+    fr = _fit(pil_right, max_slot_w, max_slot_h)
+
+    slot_w = max(fl.width, fr.width)
+    slot_h = max(fl.height, fr.height)
+    # Match visual scale when comparing an original against a smaller downscaled copy
+    fl = _fit(fl, slot_w, slot_h, allow_upscale=True)
+    fr = _fit(fr, slot_w, slot_h, allow_upscale=True)
+    total_w = slot_w * 2 + gap
+    canvas = PILImage.new("RGB", (total_w, slot_h), bg_rgb)
+
+    # Center each image inside its half-slot
+    lx = (slot_w - fl.width) // 2
+    ly = (slot_h - fl.height) // 2
+    canvas.paste(fl, (lx, ly))
+
+    rx = slot_w + gap + (slot_w - fr.width) // 2
+    ry = (slot_h - fr.height) // 2
+    canvas.paste(fr, (rx, ry))
+
+    # Draw a subtle vertical divider down the gap center
+    if gap >= 4:
+        mid = slot_w + gap // 2
+        arr = np.asarray(canvas).copy()
+        arr[:, max(0, mid - 1) : min(total_w, mid + 1)] = divider_rgb
+        canvas = PILImage.fromarray(arr, mode="RGB")
+
+    return canvas

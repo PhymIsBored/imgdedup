@@ -298,3 +298,132 @@ def test_dark_caption_bar_and_cropped_translated_manga(tmp_path: Path) -> None:
     assert grp_manga is not None, "Cropped translated manga variant was not detected!"
     assert names_manga == {"[ScanA] Ch02_p01 [EN].png", "[ScanB] Ch02_p01 [DE].jpg"}
     assert grp_manga.primary_match_type == MatchType.EDITED_TEXT
+
+
+def test_small_localized_text_edit_and_aspect_preserving_crop(tmp_path: Path) -> None:
+    from imgdedup.preview import build_diff_overlay_rgb
+
+    img_dir = tmp_path / "variants"
+    img_dir.mkdir()
+
+    # Large rich scene so a single short word covers < 0.5% of pixels
+    base = _make_rich_scene(seed=505, w=960, h=720)
+    p_orig = img_dir / "scene.png"
+    p_reenc = img_dir / "scene_reencode.jpg"
+    p_down = img_dir / "scene_downscale.png"
+    p_crop = img_dir / "scene_crop.png"
+    p_text = img_dir / "scene_text.png"
+
+    base.save(p_orig)
+    base.save(p_reenc, quality=65)
+    base.resize((720, 540), Image.Resampling.LANCZOS).save(p_down)
+
+    # Aspect-preserving ~20% crop (area = 64%, ar_diff == 0.0)
+    base.crop((96, 72, 864, 648)).save(p_crop)
+
+    # Small localized text edit (< 0.5% of image area)
+    text_img = base.copy()
+    draw = ImageDraw.Draw(text_img)
+    _draw_outlined_text(draw, (380, 320), "EDITED", _get_font(26))
+    text_img.save(p_text)
+
+    db_path = tmp_path / "variants.db"
+    with DedupDB(db_path) as db:
+        stats = run_scan([img_dir], db, scan_profile=ScanProfile.AUTO, dl_mode=DLMode.OFF)
+        groups = db.get_groups()
+
+    assert stats.failed_files == 0
+    grp, names = _find_group_for(groups, "scene.png")
+    assert grp is not None
+    assert names == {
+        "scene.png",
+        "scene_reencode.jpg",
+        "scene_downscale.png",
+        "scene_crop.png",
+        "scene_text.png",
+    }
+
+    id_to_name = {m.image.id: Path(m.image.path).name for m in grp.members}
+    pair_types = {
+        frozenset({id_to_name[p.id_a], id_to_name[p.id_b]}): p.match_type
+        for p in grp.pairs
+    }
+    assert pair_types[frozenset({"scene.png", "scene_reencode.jpg"})] == MatchType.REENCODED
+    assert pair_types[frozenset({"scene.png", "scene_downscale.png"})] == MatchType.REENCODED
+    assert pair_types[frozenset({"scene.png", "scene_text.png"})] == MatchType.EDITED_TEXT
+    assert pair_types[frozenset({"scene.png", "scene_crop.png"})] == MatchType.SIMILAR_VARIANT
+
+    # Preview diff overlay must RANSAC-align aspect-preserving crops instead of stretching
+    overlay, note = build_diff_overlay_rgb(p_orig, p_crop)
+    assert note.startswith("RANSAC"), f"Expected RANSAC alignment for crop preview, got: {note}"
+    red_frac = float(((overlay[:, :, 0] > 180) & (overlay[:, :, 1] < 100)).mean())
+    assert red_frac < 0.01, f"Expected near-zero false red diff on aligned crop, got {red_frac:.3f}"
+
+
+def test_white_background_illustration_crop_not_misclassified_as_caption_bar(tmp_path: Path) -> None:
+    from imgdedup.features import extract_features
+
+    # Simulate an illustration on a pure white canvas with subject occupying lower-center
+    canvas = np.full((600, 760, 3), 252, dtype=np.uint8)
+    rng = np.random.default_rng(606)
+    for _ in range(35):
+        cx = int(rng.integers(190, 570))
+        cy = int(rng.integers(150, 560))
+        rad = int(rng.integers(15, 55))
+        color = tuple(int(c) for c in rng.integers(25, 200, size=3))
+        cv2.circle(canvas, (cx, cy), rad, color, thickness=-1, lineType=cv2.LINE_AA)
+        cv2.circle(canvas, (cx, cy), rad, (20, 20, 20), thickness=2, lineType=cv2.LINE_AA)
+
+    img = Image.fromarray(canvas, mode="RGB")
+    cropped = img.crop((40, 20, 700, 520))
+
+    feats_crop = extract_features(np.asarray(cropped))
+    assert feats_crop.has_caption_bar is False, "White background above subject must not trigger caption bar"
+
+    img_dir = tmp_path / "white_bg"
+    img_dir.mkdir()
+    img.save(img_dir / "char.png")
+    cropped.save(img_dir / "char_crop.jpg", quality=90)
+
+    db_path = tmp_path / "white_bg.db"
+    with DedupDB(db_path) as db:
+        run_scan([img_dir], db, scan_profile=ScanProfile.AUTO, dl_mode=DLMode.OFF)
+        groups = db.get_groups()
+
+    grp, names = _find_group_for(groups, "char.png")
+    assert grp is not None and names == {"char.png", "char_crop.jpg"}
+    assert grp.primary_match_type == MatchType.SIMILAR_VARIANT
+
+
+def test_loader_rejects_corrupt_files_and_falls_back_to_cv2_on_pillow_oserror(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from PIL import ImageFile
+
+    from imgdedup.io_utils import load_image_rgb
+
+    assert ImageFile.LOAD_TRUNCATED_IMAGES is False
+
+    # 1) Genuinely corrupt file must raise (counted as failed_files, never silent black)
+    bad_file = tmp_path / "corrupt.jpg"
+    bad_file.write_bytes(b"\xff\xd8\xff\xe0not-a-valid-jpeg")
+    try:
+        load_image_rgb(bad_file)
+        assert False, "Expected load_image_rgb to raise on corrupt JPEG"
+    except Exception:
+        pass
+
+    # 2) Valid JPEG where Pillow raises OSError falls back cleanly to OpenCV
+    scene = _make_rich_scene(seed=707, w=320, h=240)
+    good_jpg = tmp_path / "good.jpg"
+    scene.save(good_jpg, quality=90)
+    expected_rgb, ew, eh, _ = load_image_rgb(good_jpg)
+
+    def _boom_load(self):
+        raise OSError("broken data stream when reading image file")
+
+    monkeypatch.setattr(ImageFile.ImageFile, "load", _boom_load)
+    fb_rgb, fw, fh, fmt = load_image_rgb(good_jpg)
+    assert (fw, fh) == (ew, eh)
+    assert fmt == "JPEG"
+    assert abs(float(fb_rgb.mean()) - float(expected_rgb.mean())) < 1.0

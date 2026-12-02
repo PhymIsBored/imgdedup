@@ -13,10 +13,11 @@ _POPCOUNT_LUT = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8
 
 @dataclass(slots=True)
 class CandidateThresholds:
-    phash_full: int = 15
+    phash_full: int = 16
     dhash_full: int = 14
-    phash_body: int = 15
+    phash_body: int = 16
     phash_center: int = 11
+    phash_center_full: int = 14
     phash_edge: int = 11
     dl_cosine: float = 0.78
 
@@ -28,6 +29,7 @@ class CandidateThresholds:
                 dhash_full=15,
                 phash_body=16,
                 phash_center=13,
+                phash_center_full=15,
                 phash_edge=12,
                 dl_cosine=0.75,
             )
@@ -37,19 +39,21 @@ class CandidateThresholds:
                 dhash_full=16,
                 phash_body=15,
                 phash_center=12,
+                phash_center_full=15,
                 phash_edge=14,
                 dl_cosine=0.76,
             )
         if profile == ScanProfile.GENERAL:
             return cls(
-                phash_full=13,
+                phash_full=14,
                 dhash_full=13,
-                phash_body=13,
+                phash_body=14,
                 phash_center=10,
+                phash_center_full=12,
                 phash_edge=10,
                 dl_cosine=0.80,
             )
-        # AUTO: generous enough for memes & translated manga, filtered strictly by Stage 3 verifier
+        # AUTO: generous enough for memes, crops & translated manga, filtered strictly by Stage 3 verifier
         return cls()
 
 
@@ -98,6 +102,11 @@ def find_perceptual_candidates(
         d_body = _hamming_block(ph_body[start:end], ph_body[col_slice])
         d_center = _hamming_block(ph_center[start:end], ph_center[col_slice])
         d_edge = _hamming_block(ph_edge[start:end], ph_edge[col_slice])
+        # Cross-view crop check: an uncropped image's center hash matches a cropped variant's full hash
+        d_crop = np.minimum(
+            _hamming_block(ph_center[start:end], ph_full[col_slice]),
+            _hamming_block(ph_full[start:end], ph_center[col_slice]),
+        )
 
         # Adaptive edge threshold bonus for manga/line-art pairs
         manga_pair = is_manga[start:end, None] | is_manga[None, col_slice]
@@ -111,9 +120,10 @@ def find_perceptual_candidates(
         hit_dhash = d_dhash <= th.dhash_full
         hit_body = d_body <= th.phash_body
         hit_center = d_center <= center_th
+        hit_crop = d_crop <= th.phash_center_full
         hit_edge = d_edge <= edge_th
 
-        hit_any = hit_full | hit_dhash | hit_body | hit_center | hit_edge
+        hit_any = hit_full | hit_dhash | hit_body | hit_center | hit_crop | hit_edge
 
         # Mask out lower triangle and diagonal within the block
         rows_idx = np.arange(start, end)[:, None]
@@ -145,6 +155,10 @@ def find_perceptual_candidates(
             if hit_center[rr, rc]:
                 v = int(d_center[rr, rc])
                 reasons.append(f"center_phash={v}")
+                dists.append(v)
+            if hit_crop[rr, rc]:
+                v = int(d_crop[rr, rc])
+                reasons.append(f"crop_phash={v}")
                 dists.append(v)
             if hit_edge[rr, rc]:
                 v = int(d_edge[rr, rc])
