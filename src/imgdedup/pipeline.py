@@ -1,0 +1,523 @@
+"""Multi-path duplicate detection pipeline orchestrator."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Callable
+
+import numpy as np
+
+from imgdedup.candidates import (
+    CandidateThresholds,
+    find_dl_candidates,
+    find_perceptual_candidates,
+)
+from imgdedup.db import DedupDB
+from imgdedup.features import extract_features
+from imgdedup.io_utils import compute_content_hash, discover_images, load_image_rgb
+from imgdedup.models import (
+    CandidatePair,
+    DLMode,
+    DuplicateGroup,
+    GroupMember,
+    ImageRecord,
+    MatchPairRecord,
+    MatchType,
+    ReviewStatus,
+    ScanProfile,
+    ScanStats,
+    VerificationResult,
+)
+from imgdedup.verify_cpu import verify_pair_cpu
+from imgdedup.verify_dl import DEFAULT_DINOV2_MODEL, DLEmbedder, dl_backend_status
+
+ProgressCallback = Callable[[str, int, int], None]
+
+_LOSSLESS_FORMATS = frozenset({"PNG", "JXL", "TIFF", "TIF", "BMP", "WEBP"})
+
+
+def _index_single_image(path: Path, size: int, mtime_ns: int) -> ImageRecord | None:
+    try:
+        rgb, orig_w, orig_h, img_fmt = load_image_rgb(path, max_dim=768)
+        feats = extract_features(rgb)
+        return ImageRecord(
+            id=None,
+            path=str(path),
+            file_size=size,
+            mtime_ns=mtime_ns,
+            content_hash=None,
+            width=orig_w,
+            height=orig_h,
+            img_format=img_fmt,
+            profile=feats.profile,
+            is_monochrome=feats.is_monochrome,
+            has_caption_bar=feats.has_caption_bar,
+            caption_bar_top=feats.caption_bar_top,
+            caption_bar_bottom=feats.caption_bar_bottom,
+            entropy=feats.entropy,
+            phash_full=feats.phash_full,
+            dhash_full=feats.dhash_full,
+            phash_center=feats.phash_center,
+            phash_body=feats.phash_body,
+            phash_edge=feats.phash_edge,
+        )
+    except Exception:
+        return None
+
+
+def _keep_rank(rec: ImageRecord) -> tuple[int, int, int, int, int, str]:
+    """Ranking tuple for recommending the best base image to keep (higher is better, path tie-break)."""
+    no_bar = 1 if not rec.has_caption_bar else 0
+    is_lossless = 1 if rec.img_format.upper() in _LOSSLESS_FORMATS else 0
+    pixels = rec.pixel_count
+    fsize = rec.file_size
+    # Shorter path preferred on tie
+    return (no_bar, pixels, is_lossless, fsize, -len(rec.path), rec.path)
+
+
+def _cluster_pairs(
+    records_by_id: dict[int, ImageRecord],
+    pairs: list[MatchPairRecord],
+) -> list[DuplicateGroup]:
+    """Cluster verified pairs into connected duplicate groups with smart keep recommendations."""
+    if not pairs:
+        return []
+
+    parent: dict[int, int] = {}
+
+    def find(x: int) -> int:
+        parent.setdefault(x, x)
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    for p in pairs:
+        union(p.id_a, p.id_b)
+
+    comp_nodes: dict[int, set[int]] = {}
+    for img_id in list(parent.keys()):
+        comp_nodes.setdefault(find(img_id), set()).add(img_id)
+
+    comp_pairs: dict[int, list[MatchPairRecord]] = {}
+    for p in pairs:
+        comp_pairs.setdefault(find(p.id_a), []).append(p)
+
+    # Priority order for assigning group primary match type
+    type_priority = {
+        MatchType.EDITED_TEXT: 0,
+        MatchType.EXACT: 1,
+        MatchType.REENCODED: 2,
+        MatchType.SIMILAR_VARIANT: 3,
+    }
+
+    raw_groups: list[DuplicateGroup] = []
+    for root, node_ids in comp_nodes.items():
+        if len(node_ids) < 2:
+            continue
+        gpairs = comp_pairs.get(root, [])
+        if not gpairs:
+            continue
+
+        present_types = {p.match_type for p in gpairs}
+        if present_types == {MatchType.EXACT}:
+            primary_type = MatchType.EXACT
+        elif MatchType.EDITED_TEXT in present_types:
+            primary_type = MatchType.EDITED_TEXT
+        elif MatchType.SIMILAR_VARIANT in present_types:
+            primary_type = MatchType.SIMILAR_VARIANT
+        else:
+            primary_type = MatchType.REENCODED
+
+        max_conf = max(p.confidence for p in gpairs)
+        min_conf = min(p.confidence for p in gpairs)
+
+        node_recs = [records_by_id[i] for i in node_ids if i in records_by_id]
+        if len(node_recs) < 2:
+            continue
+
+        # Pick single recommended keeper
+        keeper = max(node_recs, key=_keep_rank)
+
+        # Determine each member's strongest edge inside the group
+        best_edge_by_id: dict[int, MatchPairRecord] = {}
+        for p in gpairs:
+            for endpoint in (p.id_a, p.id_b):
+                prev = best_edge_by_id.get(endpoint)
+                if prev is None or p.confidence > prev.confidence:
+                    best_edge_by_id[endpoint] = p
+
+        members: list[GroupMember] = []
+        for rec in sorted(node_recs, key=_keep_rank, reverse=True):
+            assert rec.id is not None
+            edge = best_edge_by_id.get(rec.id)
+            members.append(
+                GroupMember(
+                    image=rec,
+                    status=ReviewStatus.UNREVIEWED,
+                    recommended_keep=(rec.id == keeper.id),
+                    best_match_type=edge.match_type if edge else primary_type,
+                    best_confidence=edge.confidence if edge else max_conf,
+                    verification_path=edge.verification_path if edge else "",
+                )
+            )
+
+        raw_groups.append(
+            DuplicateGroup(
+                group_id=0,
+                primary_match_type=primary_type,
+                max_confidence=max_conf,
+                min_confidence=min_conf,
+                members=members,
+                pairs=gpairs,
+            )
+        )
+
+    # Deterministic, helpful group ordering
+    raw_groups.sort(
+        key=lambda g: (
+            type_priority.get(g.primary_match_type, 9),
+            -len(g.members),
+            -g.max_confidence,
+            g.members[0].image.path,
+        )
+    )
+    for idx, grp in enumerate(raw_groups, start=1):
+        grp.group_id = idx
+
+    return raw_groups
+
+
+def run_scan(
+    roots: list[Path],
+    db: DedupDB,
+    *,
+    recursive: bool = True,
+    include_hidden: bool = False,
+    prune_missing: bool = True,
+    scan_profile: ScanProfile = ScanProfile.AUTO,
+    dl_mode: DLMode = DLMode.AUTO,
+    dl_recall: bool = False,
+    dl_model: str = DEFAULT_DINOV2_MODEL,
+    onnx_model: Path | None = None,
+    allow_rotation: bool = False,
+    exhaustive: bool = False,
+    workers: int | None = None,
+    progress: ProgressCallback | None = None,
+) -> ScanStats:
+    """Execute the multi-path scan pipeline and store results in SQLite."""
+    t0 = time.perf_counter()
+    stats = ScanStats()
+    max_workers = workers or max(1, min(8, (os.cpu_count() or 4)))
+
+    def _report(stage: str, current: int, total: int) -> None:
+        if progress is not None:
+            progress(stage, current, total)
+
+    # ------------------------------------------------------------------
+    # 0. Discover files and check fingerprint cache
+    # ------------------------------------------------------------------
+    paths = discover_images(roots, recursive=recursive, include_hidden=include_hidden)
+    stats.total_files = len(paths)
+    active_path_strs = {str(p) for p in paths}
+
+    if prune_missing:
+        db.prune_missing_paths(active_path_strs)
+
+    existing_by_path = db.get_all_images_by_path()
+    to_index: list[tuple[Path, int, int]] = []
+    active_records: list[ImageRecord] = []
+
+    for p in paths:
+        try:
+            st = p.stat()
+        except OSError:
+            stats.failed_files += 1
+            continue
+        p_str = str(p)
+        cached = existing_by_path.get(p_str)
+        if (
+            cached is not None
+            and cached.file_size == st.st_size
+            and cached.mtime_ns == st.st_mtime_ns
+            and cached.width > 0
+            and cached.height > 0
+        ):
+            stats.cached_files += 1
+            active_records.append(cached)
+        else:
+            to_index.append((p, st.st_size, st.st_mtime_ns))
+
+    # Index new/changed files in parallel
+    _report("Indexing images", 0, len(to_index))
+    if to_index:
+        done = 0
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futs = [
+                pool.submit(_index_single_image, p, sz, mt)
+                for p, sz, mt in to_index
+            ]
+            for fut in as_completed(futs):
+                rec = fut.result()
+                done += 1
+                if rec is None:
+                    stats.failed_files += 1
+                else:
+                    db.upsert_image(rec)
+                    active_records.append(rec)
+                    stats.indexed_files += 1
+                _report("Indexing images", done, len(to_index))
+        db.commit()
+
+    records_by_id: dict[int, ImageRecord] = {
+        int(r.id): r for r in active_records if r.id is not None
+    }
+
+    # ------------------------------------------------------------------
+    # 1. Stage 1: Exact Duplicates (size grouping + BLAKE3/SHA-256)
+    # ------------------------------------------------------------------
+    by_size: dict[int, list[ImageRecord]] = {}
+    for rec in active_records:
+        by_size.setdefault(rec.file_size, []).append(rec)
+
+    need_hash = [
+        rec
+        for group in by_size.values()
+        if len(group) >= 2
+        for rec in group
+        if not rec.content_hash
+    ]
+    _report("Hashing exact candidates", 0, len(need_hash))
+    if need_hash:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            fut_map = {
+                pool.submit(compute_content_hash, Path(rec.path)): rec
+                for rec in need_hash
+            }
+            done = 0
+            for fut in as_completed(fut_map):
+                rec = fut_map[fut]
+                done += 1
+                try:
+                    h = fut.result()
+                    rec.content_hash = h
+                    assert rec.id is not None
+                    db.update_content_hash(rec.id, h)
+                except OSError:
+                    pass
+                _report("Hashing exact candidates", done, len(need_hash))
+        db.commit()
+
+    by_hash: dict[str, list[ImageRecord]] = {}
+    canonical_records: list[ImageRecord] = []
+    verified_pairs: dict[tuple[int, int], MatchPairRecord] = {}
+
+    for rec in active_records:
+        if rec.content_hash and len(by_size.get(rec.file_size, ())) >= 2:
+            by_hash.setdefault(rec.content_hash, []).append(rec)
+        else:
+            canonical_records.append(rec)
+
+    for content_hash, recs in by_hash.items():
+        ordered = sorted(recs, key=_keep_rank, reverse=True)
+        rep = ordered[0]
+        canonical_records.append(rep)
+        assert rep.id is not None
+        for dup in ordered[1:]:
+            assert dup.id is not None
+            key = (min(rep.id, dup.id), max(rep.id, dup.id))
+            verified_pairs[key] = MatchPairRecord(
+                id_a=key[0],
+                id_b=key[1],
+                match_type=MatchType.EXACT,
+                confidence=1.0,
+                verification_path="exact_hash",
+                details={"content_hash": content_hash, "file_size": rec.file_size},
+            )
+            stats.exact_pairs += 1
+
+    # ------------------------------------------------------------------
+    # 2. Stage 2: Fast CPU Candidate Retrieval
+    # ------------------------------------------------------------------
+    _report("Retrieving perceptual candidates", 0, len(canonical_records))
+    cand_map: dict[tuple[int, int], CandidatePair] = {}
+
+    if exhaustive and len(canonical_records) <= 250:
+        for i in range(len(canonical_records)):
+            id_a = int(canonical_records[i].id)  # type: ignore[arg-type]
+            for j in range(i + 1, len(canonical_records)):
+                id_b = int(canonical_records[j].id)  # type: ignore[arg-type]
+                key = (min(id_a, id_b), max(id_a, id_b))
+                cand_map[key] = CandidatePair(
+                    id_a=key[0], id_b=key[1], source="exhaustive", reasons=["exhaustive"]
+                )
+    else:
+        for cand in find_perceptual_candidates(canonical_records, scan_profile=scan_profile):
+            key = (min(cand.id_a, cand.id_b), max(cand.id_a, cand.id_b))
+            cand_map[key] = cand
+    _report("Retrieving perceptual candidates", len(canonical_records), len(canonical_records))
+
+    # ------------------------------------------------------------------
+    # Optional DL Backend Initialization & Global DL Recall Retrieval
+    # ------------------------------------------------------------------
+    embedder: DLEmbedder | None = None
+    if dl_mode != DLMode.OFF:
+        avail, backend_label = dl_backend_status(onnx_model)
+        if avail:
+            embedder = DLEmbedder(model_name=dl_model, onnx_model=onnx_model)
+            stats.dl_backend_used = backend_label
+        else:
+            stats.dl_backend_used = "unavailable (install dl extra / nix develop .#dl)"
+
+    if embedder is not None and (dl_mode == DLMode.ALWAYS or dl_recall) and len(canonical_records) >= 2:
+        # Ensure embedder is loaded so backend_id is resolved for cache key
+        embedder._ensure_loaded()
+        model_key = embedder.backend_id
+        stats.dl_backend_used = model_key
+
+        canon_ids = [int(r.id) for r in canonical_records if r.id is not None]
+        cached_embs = db.get_dl_embeddings(canon_ids, model_key)
+        missing_recs = [r for r in canonical_records if r.id not in cached_embs]
+
+        _report("Computing DL embeddings", 0, len(missing_recs))
+        for idx, rec in enumerate(missing_recs, start=1):
+            assert rec.id is not None
+            try:
+                bundle = embedder.embed_path(rec.path, with_patches=False)
+                cached_embs[rec.id] = bundle.global_emb
+                db.upsert_dl_embedding(rec.id, model_key, bundle.global_emb)
+            except Exception:
+                pass
+            _report("Computing DL embeddings", idx, len(missing_recs))
+        if missing_recs:
+            db.commit()
+
+        emb_ids = [i for i in canon_ids if i in cached_embs]
+        if len(emb_ids) >= 2:
+            emb_mat = np.stack([cached_embs[i] for i in emb_ids], axis=0)
+            th = CandidateThresholds.for_profile(scan_profile)
+            dl_cands = find_dl_candidates(emb_ids, emb_mat, cosine_threshold=th.dl_cosine)
+            for cand in dl_cands:
+                key = (min(cand.id_a, cand.id_b), max(cand.id_a, cand.id_b))
+                if key not in cand_map:
+                    cand_map[key] = cand
+                    stats.dl_recall_candidates += 1
+                else:
+                    cand_map[key].dl_similarity = cand.dl_similarity
+                    cand_map[key].reasons.extend(cand.reasons)
+
+    all_candidates = list(cand_map.values())
+    stats.candidate_pairs = len(all_candidates)
+
+    # ------------------------------------------------------------------
+    # 3. Stage 3: Fast CPU Multi-Path Verification (Patches + RANSAC)
+    # ------------------------------------------------------------------
+    ambiguous_results: list[tuple[CandidatePair, VerificationResult]] = []
+    cpu_moderate_matches: list[tuple[CandidatePair, VerificationResult]] = []
+    img_cache: dict[int, np.ndarray] = {}
+
+    _report("Verifying candidates (CPU)", 0, len(all_candidates))
+    for idx, cand in enumerate(all_candidates, start=1):
+        rec_a = records_by_id.get(cand.id_a)
+        rec_b = records_by_id.get(cand.id_b)
+        if rec_a is None or rec_b is None:
+            continue
+
+        res = verify_pair_cpu(
+            rec_a,
+            rec_b,
+            cand,
+            scan_profile=scan_profile,
+            allow_rotation=allow_rotation,
+            image_cache=img_cache,
+        )
+        if res.is_match and res.match_type is not None:
+            key = (min(res.id_a, res.id_b), max(res.id_a, res.id_b))
+            verified_pairs[key] = MatchPairRecord(
+                id_a=key[0],
+                id_b=key[1],
+                match_type=res.match_type,
+                confidence=res.confidence,
+                verification_path=res.verification_path,
+                details=res.details,
+            )
+            stats.cpu_verified_pairs += 1
+            # In ALWAYS mode, cross-check lower-confidence CPU matches with DL too
+            if dl_mode == DLMode.ALWAYS and res.confidence < 0.86:
+                cpu_moderate_matches.append((cand, res))
+        elif res.ambiguous:
+            ambiguous_results.append((cand, res))
+
+        _report("Verifying candidates (CPU)", idx, len(all_candidates))
+
+    # ------------------------------------------------------------------
+    # 4. Stage 4: Adaptive Deep-Learning Escalation
+    # ------------------------------------------------------------------
+    if embedder is not None and (ambiguous_results or cpu_moderate_matches):
+        to_escalate = list(ambiguous_results) + list(cpu_moderate_matches)
+        _report("Verifying uncertain pairs (DL)", 0, len(to_escalate))
+        for idx, (cand, cpu_res) in enumerate(to_escalate, start=1):
+            rec_a = records_by_id.get(cand.id_a)
+            rec_b = records_by_id.get(cand.id_b)
+            if rec_a is None or rec_b is None:
+                continue
+            stats.dl_escalated_pairs += 1
+            dl_res = embedder.verify_pair(rec_a, rec_b, cpu_res)
+            key = (min(dl_res.id_a, dl_res.id_b), max(dl_res.id_a, dl_res.id_b))
+
+            if dl_res.is_match and dl_res.match_type is not None:
+                if key in verified_pairs:
+                    # Fuse CPU + DL confidence & details
+                    prev = verified_pairs[key]
+                    fused_conf = round(max(prev.confidence, 0.5 * (prev.confidence + dl_res.confidence)), 4)
+                    verified_pairs[key] = MatchPairRecord(
+                        id_a=key[0],
+                        id_b=key[1],
+                        match_type=prev.match_type,
+                        confidence=fused_conf,
+                        verification_path=f"{prev.verification_path}+{dl_res.verification_path}",
+                        details={**prev.details, **dl_res.details},
+                    )
+                else:
+                    verified_pairs[key] = MatchPairRecord(
+                        id_a=key[0],
+                        id_b=key[1],
+                        match_type=dl_res.match_type,
+                        confidence=dl_res.confidence,
+                        verification_path=dl_res.verification_path,
+                        details=dl_res.details,
+                    )
+                    stats.dl_confirmed_pairs += 1
+            elif key in verified_pairs and dl_mode == DLMode.ALWAYS:
+                # DL double-check rejected a weak CPU match -> remove false positive
+                if dl_res.details.get("dl_global_cos", 1.0) < 0.65:
+                    del verified_pairs[key]
+
+            _report("Verifying uncertain pairs (DL)", idx, len(to_escalate))
+
+    # ------------------------------------------------------------------
+    # 5. Stage 5: Cluster into Duplicate Groups & Save to SQLite
+    # ------------------------------------------------------------------
+    pair_list = list(verified_pairs.values())
+    groups = _cluster_pairs(records_by_id, pair_list)
+    db.replace_matches_and_groups(pair_list, groups)
+
+    db.set_meta("last_scan_roots", json.dumps([str(r.expanduser().resolve()) for r in roots]))
+    db.set_meta("last_scan_time", str(time.time()))
+    db.set_meta("last_dl_backend", stats.dl_backend_used)
+
+    stats.total_groups = len(groups)
+    stats.elapsed_seconds = round(time.perf_counter() - t0, 3)
+    return stats
