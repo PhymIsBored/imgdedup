@@ -46,13 +46,16 @@ nix run .#dl -- scan ~/Pictures --dl auto
    # Or tune explicitly:
    python -m imgdedup scan ~/Pictures/manga --profile manga --dl auto
    ```
-2. **Review & Flag** interactively in the TUI (side-by-side preview + aligned red/blue diff heatmap showing edited text):
+2. **Review & Flag** interactively in the TUI (side-by-side preview + aligned red/blue diff heatmap showing edited text; automatically selects **Kitty graphics protocol → Sixel → Unicode half-block** fallback):
    ```bash
    python -m imgdedup review
+   # Or override the terminal image renderer explicitly:
+   python -m imgdedup review --protocol kitty   # auto | kitty | sixel | halfblock
    ```
    TUI shortcuts:
    - `Tab`: switch between Groups list and Files table
    - `v`: cycle preview (`side-by-side` → `diff` heatmap → `details`)
+   - `r`: cycle image renderer (`kitty` → `sixel` → `halfblock`)
    - `f`: cycle filter (`all` → `unreviewed` → `edited_text` → `exact` → `reencoded` → `flagged`)
    - `d` / `k` / `u`: flag selected file `DELETE` / `KEEP` / clear
    - `a`: keep `★` recommended file, flag rest of group for `DELETE`

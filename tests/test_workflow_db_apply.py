@@ -294,3 +294,139 @@ def test_cli_handles_bracketed_filenames_cleanly(tmp_path: Path) -> None:
     res = runner.invoke(app, ["apply", "--db", str(db_path)])
     assert res.exit_code == 0, res.output
     assert "DRY RUN" in res.output
+
+
+def test_image_protocol_fallback_priority(monkeypatch) -> None:
+    import textual_image._terminal as ti_term
+
+    import imgdedup.preview as preview
+    from imgdedup.preview import ImageProtocol, detect_image_protocol
+
+    monkeypatch.setattr(preview, "textual_image_available", lambda: True)
+    monkeypatch.setattr(preview, "is_interactive_tty", lambda: True)
+
+    # 1) Kitty + Sixel both supported -> Kitty wins
+    monkeypatch.setattr(
+        ti_term,
+        "probe_terminal",
+        lambda: ti_term.TerminalCapabilities(ti_term.CellSize(10, 20), sixel=True, tgp=True),
+    )
+    assert detect_image_protocol(ImageProtocol.AUTO) == ImageProtocol.KITTY
+
+    # 2) Kitty only -> Kitty
+    monkeypatch.setattr(
+        ti_term,
+        "probe_terminal",
+        lambda: ti_term.TerminalCapabilities(ti_term.CellSize(10, 20), sixel=False, tgp=True),
+    )
+    assert detect_image_protocol(ImageProtocol.AUTO) == ImageProtocol.KITTY
+
+    # 3) No Kitty, Sixel supported -> Sixel fallback
+    monkeypatch.setattr(
+        ti_term,
+        "probe_terminal",
+        lambda: ti_term.TerminalCapabilities(ti_term.CellSize(10, 20), sixel=True, tgp=False),
+    )
+    assert detect_image_protocol(ImageProtocol.AUTO) == ImageProtocol.SIXEL
+
+    # 4) Neither supported -> Half-block fallback
+    monkeypatch.setattr(
+        ti_term,
+        "probe_terminal",
+        lambda: ti_term.TerminalCapabilities(ti_term.CellSize(10, 20), sixel=False, tgp=False),
+    )
+    assert detect_image_protocol(ImageProtocol.AUTO) == ImageProtocol.HALFBLOCK
+
+    # 5) Probe exception -> safe Half-block fallback
+    def _boom():
+        raise TimeoutError("no response")
+
+    monkeypatch.setattr(ti_term, "probe_terminal", _boom)
+    assert detect_image_protocol(ImageProtocol.AUTO) == ImageProtocol.HALFBLOCK
+
+    # 6) Non-TTY -> AUTO falls back immediately to Half-block without probing
+    monkeypatch.setattr(preview, "is_interactive_tty", lambda: False)
+    assert detect_image_protocol(ImageProtocol.AUTO) == ImageProtocol.HALFBLOCK
+
+    # 7) Explicit Kitty/Sixel falls back to Half-block if textual-image is unavailable
+    monkeypatch.setattr(preview, "textual_image_available", lambda: False)
+    assert detect_image_protocol(ImageProtocol.KITTY) == ImageProtocol.HALFBLOCK
+    assert detect_image_protocol(ImageProtocol.SIXEL) == ImageProtocol.HALFBLOCK
+
+
+def test_tui_kitty_sixel_and_protocol_cycling(tmp_path: Path, monkeypatch) -> None:
+    from textual.containers import Horizontal
+    from textual.widgets import Static
+
+    from imgdedup.preview import ImageProtocol, ensure_probe_seeded
+
+    ensure_probe_seeded()
+    import textual_image.renderable.tgp as tgp_mod
+    from textual_image.widget import SixelImage, TGPImage
+
+    tgp_calls: list[dict] = []
+    monkeypatch.setattr(
+        tgp_mod,
+        "_send_tgp_message",
+        lambda *, payload=None, **kwargs: tgp_calls.append({"payload": bool(payload), **kwargs}),
+    )
+
+    img_dir = tmp_path / "imgs"
+    _create_small_dataset(img_dir)
+    db_path = tmp_path / "state.db"
+
+    with DedupDB(db_path) as db:
+        run_scan([img_dir], db, dl_mode=DLMode.OFF)
+
+    async def _run_tui() -> None:
+        tui = ReviewApp(db_path, protocol=ImageProtocol.KITTY)
+        async with tui.run_test(size=(110, 36)) as pilot:
+            await pilot.pause()
+            # Kitty TGPImage widgets mounted & displaying images
+            assert tui.protocol == ImageProtocol.KITTY
+            assert isinstance(tui._img_left, TGPImage)
+            assert isinstance(tui._img_right, TGPImage)
+            assert tui._img_left.image is not None
+            assert tui._img_right.image is not None
+            assert tui.query_one("#preview-graphics", Horizontal).display is True
+            assert tui.query_one("#preview-body", Static).display is False
+
+            # Diff mode in Kitty still uses TGPImage widgets
+            await pilot.press("v")
+            await pilot.pause()
+            assert tui.active_preview == "diff"
+            assert tui._img_left.image is not None
+            assert tui._img_right.image is not None
+
+            # Details mode hides & clears graphics widgets (frees Kitty image buffers)
+            await pilot.press("v")
+            await pilot.pause()
+            assert tui.active_preview == "details"
+            assert tui._img_left.image is None
+            assert tui._img_right.image is None
+            assert tui.query_one("#preview-graphics", Horizontal).display is False
+            assert tui.query_one("#preview-body", Static).display is True
+
+            # Back to side-by-side, then cycle renderer Kitty -> Sixel -> Half-block
+            await pilot.press("v")
+            await pilot.pause()
+            await pilot.press("r")
+            await pilot.pause()
+            assert tui.protocol == ImageProtocol.SIXEL
+            assert isinstance(tui._img_left, SixelImage)
+            assert isinstance(tui._img_right, SixelImage)
+            assert tui._img_left.image is not None
+            assert tui.query_one("#preview-graphics", Horizontal).display is True
+
+            await pilot.press("r")
+            await pilot.pause()
+            assert tui.protocol == ImageProtocol.HALFBLOCK
+            assert tui.query_one("#preview-graphics", Horizontal).display is False
+            assert tui.query_one("#preview-body", Static).display is True
+
+    asyncio.run(_run_tui())
+
+    # Verify Kitty TGP upload, virtual placement (U=1), and delete cleanup (a='d') were invoked
+    assert any(c.get("f") == 100 for c in tgp_calls), "Expected Kitty image upload messages"
+    assert any(c.get("a") == "p" and c.get("U") == 1 for c in tgp_calls), "Expected Kitty virtual placement"
+    assert any(c.get("a") == "d" for c in tgp_calls), "Expected Kitty image cleanup on clear/unmount"

@@ -5,25 +5,34 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
+from typing import Any
 
 from rich.text import Text
 from textual import on
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.events import Resize
 from textual.widgets import DataTable, Footer, Header, Static
 
 from imgdedup.db import DedupDB
 from imgdedup.io_utils import format_bytes
 from imgdedup.models import DuplicateGroup, GroupMember, MatchType, ReviewStatus
 from imgdedup.preview import (
+    ImageProtocol,
+    build_diff_overlay_pil,
+    detect_image_protocol,
+    ensure_probe_seeded,
+    load_preview_pil,
     render_diff_preview,
     render_side_by_side,
     render_single_preview,
+    textual_image_available,
 )
 
 FILTER_MODES = ("all", "unreviewed", "edited_text", "exact", "reencoded", "flagged")
 PREVIEW_MODES = ("side-by-side", "diff", "details")
+PROTOCOL_CYCLE = (ImageProtocol.KITTY, ImageProtocol.SIXEL, ImageProtocol.HALFBLOCK)
 
 _TYPE_COLORS = {
     MatchType.EXACT: "green",
@@ -72,15 +81,35 @@ class ReviewApp(App[None]):
     #preview-pane {
         height: 60%;
         padding: 0 1;
-        overflow-y: auto;
+        layout: vertical;
     }
     #preview-header {
         height: auto;
         color: $text-muted;
         padding: 0 0 1 0;
     }
-    #preview-body {
+    #preview-graphics {
+        height: 1fr;
+        width: 100%;
+    }
+    .preview-slot {
+        width: 1fr;
+        height: 1fr;
+        align: center middle;
+        padding: 0 1;
+    }
+    #preview-slot-left {
+        border-right: solid $primary-darken-3;
+    }
+    .preview-img {
+        width: auto;
         height: auto;
+        max-width: 100%;
+        max-height: 100%;
+    }
+    #preview-body {
+        height: 1fr;
+        overflow-y: auto;
     }
     DataTable {
         height: 1fr;
@@ -97,16 +126,23 @@ class ReviewApp(App[None]):
         Binding("e", "flag_exact", "Auto-Exact"),
         Binding("x", "dismiss_group", "Dismiss Grp"),
         Binding("v", "cycle_preview", "View Mode"),
+        Binding("r", "cycle_protocol", "Renderer"),
         Binding("f", "cycle_filter", "Filter"),
         Binding("n", "next_group", "Next Grp"),
         Binding("p", "prev_group", "Prev Grp"),
         Binding("o", "open_external", "Open"),
     ]
 
-    def __init__(self, db_path: Path, initial_filter: str = "all") -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        initial_filter: str = "all",
+        protocol: ImageProtocol = ImageProtocol.AUTO,
+    ) -> None:
         super().__init__()
         self.db_path = db_path
         self.db = DedupDB(db_path)
+        self.protocol: ImageProtocol = detect_image_protocol(protocol, allow_probe=True)
         self.filter_idx = (
             FILTER_MODES.index(initial_filter) if initial_filter in FILTER_MODES else 0
         )
@@ -114,6 +150,9 @@ class ReviewApp(App[None]):
         self.groups: list[DuplicateGroup] = []
         self.current_group_idx: int = 0
         self.current_member_idx: int = 0
+        self._mounted_protocol: ImageProtocol | None = None
+        self._img_left: Any = None
+        self._img_right: Any = None
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=False)
@@ -126,6 +165,9 @@ class ReviewApp(App[None]):
                     yield DataTable(id="members-table", cursor_type="row")
                 with Vertical(id="preview-pane"):
                     yield Static("", id="preview-header", markup=False)
+                    with Horizontal(id="preview-graphics"):
+                        yield Vertical(id="preview-slot-left", classes="preview-slot")
+                        yield Vertical(id="preview-slot-right", classes="preview-slot")
                     yield Static("", id="preview-body", markup=False)
         yield Footer()
 
@@ -140,7 +182,12 @@ class ReviewApp(App[None]):
         gtable.focus()
 
     def on_unmount(self) -> None:
+        self._clear_graphics_images()
         self.db.close()
+
+    def on_resize(self, _event: Resize) -> None:
+        if self.protocol == ImageProtocol.HALFBLOCK and self.active_preview != "details":
+            self._render_preview()
 
     @property
     def active_filter(self) -> str:
@@ -167,10 +214,19 @@ class ReviewApp(App[None]):
         del_bytes = format_bytes(summary["flagged_delete_bytes"])
         bar = self.query_one("#status-bar", Static)
         text = Text()
-        text.append(f"Filter: ", style="dim")
+        text.append("Filter: ", style="dim")
         text.append(f"{self.active_filter.upper()}", style="bold cyan")
-        text.append(f"  |  View: ", style="dim")
+        text.append("  |  View: ", style="dim")
         text.append(f"{self.active_preview}", style="bold yellow")
+        text.append("  |  Render: ", style="dim")
+        render_color = (
+            "bold green"
+            if self.protocol == ImageProtocol.KITTY
+            else "bold blue"
+            if self.protocol == ImageProtocol.SIXEL
+            else "bold white"
+        )
+        text.append(self.protocol.value.upper(), style=render_color)
         text.append(
             f"  |  Groups: {len(self.groups)}/{summary['total_groups']}"
             f"  |  Flagged DEL: ",
@@ -238,7 +294,7 @@ class ReviewApp(App[None]):
             self._render_preview()
             return
 
-        for idx, m in enumerate(grp.members):
+        for m in grp.members:
             badge_str, badge_style = _STATUS_BADGES[m.status]
             flag_cell = Text(badge_str, style=badge_style)
             fname = Path(m.image.path).name
@@ -282,22 +338,156 @@ class ReviewApp(App[None]):
             return ref, other
         return ref, sel
 
+    # ------------------------------------------------------------------
+    # Graphics widget lifecycle (Kitty TGP / Sixel) with clean fallback
+    # ------------------------------------------------------------------
+    def _clear_graphics_images(self) -> None:
+        for widget in (self._img_left, self._img_right):
+            if widget is not None:
+                try:
+                    widget.image = None
+                except Exception:
+                    pass
+
+    def _show_text_preview(self) -> None:
+        self._clear_graphics_images()
+        self.query_one("#preview-graphics", Horizontal).display = False
+        self.query_one("#preview-body", Static).display = True
+
+    def _ensure_graphics_widgets(self) -> tuple[Any, Any]:
+        """Mount or reuse Kitty (`TGPImage`) or Sixel (`SixelImage`) widgets."""
+        if (
+            self._mounted_protocol == self.protocol
+            and self._img_left is not None
+            and self._img_right is not None
+        ):
+            return self._img_left, self._img_right
+
+        # Seed default cell size if terminal wasn't probed prior to Textual startup
+        ensure_probe_seeded()
+        from textual_image.widget import SixelImage, TGPImage
+
+        widget_cls = TGPImage if self.protocol == ImageProtocol.KITTY else SixelImage
+
+        self._clear_graphics_images()
+        slot_left = self.query_one("#preview-slot-left", Vertical)
+        slot_right = self.query_one("#preview-slot-right", Vertical)
+        slot_left.remove_children()
+        slot_right.remove_children()
+
+        img_left = widget_cls(None, classes="preview-img")
+        img_right = widget_cls(None, classes="preview-img")
+        slot_left.mount(img_left)
+        slot_right.mount(img_right)
+
+        self._img_left = img_left
+        self._img_right = img_right
+        self._mounted_protocol = self.protocol
+        return img_left, img_right
+
+    def _render_graphics_preview(
+        self,
+        ref: GroupMember,
+        sel: GroupMember,
+        mode: str,
+    ) -> None:
+        header = self.query_one("#preview-header", Static)
+        graphics = self.query_one("#preview-graphics", Horizontal)
+        body = self.query_one("#preview-body", Static)
+        slot_right = self.query_one("#preview-slot-right", Vertical)
+
+        img_left, img_right = self._ensure_graphics_widgets()
+        left_name = Path(ref.image.path).name
+        right_name = Path(sel.image.path).name
+        proto_tag = self.protocol.value.upper()
+
+        pil_left = load_preview_pil(ref.image.path)
+        if mode == "diff":
+            pil_right, align_note = build_diff_overlay_pil(ref.image.path, sel.image.path)
+            slot_right.display = True
+            img_left.image = pil_left
+            img_right.image = pil_right
+            header.update(
+                f"[DIFF · {proto_tag}] Left: ★ {left_name}  |  Right: Diff vs {right_name} "
+                f"(red=edited pixels, blue=caption/crop) [{align_note}]"
+            )
+        elif ref.image.id == sel.image.id:
+            slot_right.display = False
+            img_right.image = None
+            img_left.image = pil_left
+            header.update(f"[SINGLE · {proto_tag}] {left_name}")
+        else:
+            pil_right = load_preview_pil(sel.image.path)
+            slot_right.display = True
+            img_left.image = pil_left
+            img_right.image = pil_right
+            header.update(
+                f"[SIDE-BY-SIDE · {proto_tag}] Left: ★ {left_name} ({ref.image.width}x{ref.image.height})"
+                f"  |  Right: {right_name} ({sel.image.width}x{sel.image.height})"
+            )
+
+        body.display = False
+        graphics.display = True
+
+    def _render_halfblock_preview(
+        self,
+        ref: GroupMember,
+        sel: GroupMember,
+        mode: str,
+    ) -> None:
+        header = self.query_one("#preview-header", Static)
+        body = self.query_one("#preview-body", Static)
+        pane = self.query_one("#preview-pane", Vertical)
+        avail_cols = max(40, pane.size.width - 4)
+        avail_rows = max(10, pane.size.height - 5)
+
+        self._show_text_preview()
+        left_name = Path(ref.image.path).name
+        right_name = Path(sel.image.path).name
+
+        if mode == "diff":
+            rendered, align_note = render_diff_preview(
+                ref.image.path,
+                sel.image.path,
+                cols=avail_cols,
+                rows=avail_rows,
+            )
+            header.update(
+                f"[DIFF · HALFBLOCK] Left: ★ {left_name}  |  Right: Diff vs {right_name} "
+                f"(red=edited pixels, blue=caption/crop) [{align_note}]"
+            )
+            body.update(rendered)
+        elif ref.image.id == sel.image.id:
+            rendered = render_single_preview(ref.image.path, cols=avail_cols, rows=avail_rows)
+            header.update(f"[SINGLE · HALFBLOCK] {left_name}")
+            body.update(rendered)
+        else:
+            rendered = render_side_by_side(
+                ref.image.path,
+                sel.image.path,
+                cols=avail_cols,
+                rows=avail_rows,
+            )
+            header.update(
+                f"[SIDE-BY-SIDE · HALFBLOCK] Left: ★ {left_name} ({ref.image.width}x{ref.image.height})"
+                f"  |  Right: {right_name} ({sel.image.width}x{sel.image.height})"
+            )
+            body.update(rendered)
+
     def _render_preview(self) -> None:
         header = self.query_one("#preview-header", Static)
         body = self.query_one("#preview-body", Static)
         grp = self._current_group()
         if grp is None:
+            self._show_text_preview()
             header.update("No duplicate groups match the current filter.")
             body.update("Press 'f' to cycle filters or 'q' to quit.")
             return
 
         ref, sel = self._reference_and_selected(grp)
-        pane = self.query_one("#preview-pane", Vertical)
-        avail_cols = max(40, pane.size.width - 4)
-        avail_rows = max(10, pane.size.height - 5)
-
         mode = self.active_preview
         if mode == "details":
+            self._show_text_preview()
             header.update(
                 f"Group #{grp.group_id} ({grp.primary_match_type.value}) — Full Paths & Verification Details"
             )
@@ -323,37 +513,40 @@ class ReviewApp(App[None]):
         left_name = Path(ref.image.path).name
         right_name = Path(sel.image.path).name
         try:
-            if mode == "diff":
-                rendered, align_note = render_diff_preview(
-                    ref.image.path,
-                    sel.image.path,
-                    cols=avail_cols,
-                    rows=avail_rows,
-                )
-                header.update(
-                    f"[DIFF] Left: ★ {left_name}  |  Right: Diff vs {right_name} "
-                    f"(red=edited pixels, blue=caption/crop) [{align_note}]"
-                )
-                body.update(rendered)
-            else:
-                if ref.image.id == sel.image.id:
-                    rendered = render_single_preview(
-                        ref.image.path, cols=avail_cols, rows=avail_rows
-                    )
-                    header.update(f"[SINGLE] {left_name}")
-                else:
-                    rendered = render_side_by_side(
-                        ref.image.path,
-                        sel.image.path,
-                        cols=avail_cols,
-                        rows=avail_rows,
-                    )
-                    header.update(
-                        f"[SIDE-BY-SIDE] Left: ★ {left_name} ({ref.image.width}x{ref.image.height})"
-                        f"  |  Right: {right_name} ({sel.image.width}x{sel.image.height})"
-                    )
-                body.update(rendered)
+            if self.protocol in (ImageProtocol.KITTY, ImageProtocol.SIXEL):
+                try:
+                    self._render_graphics_preview(ref, sel, mode)
+                    return
+                except Exception as exc:
+                    # Graceful runtime fallback: Kitty -> Sixel -> Half-block
+                    if self.protocol == ImageProtocol.KITTY:
+                        self.protocol = ImageProtocol.SIXEL
+                        self.notify(
+                            f"Kitty rendering failed ({exc}); falling back to Sixel.",
+                            severity="warning",
+                        )
+                        try:
+                            self._update_status_bar()
+                            self._render_graphics_preview(ref, sel, mode)
+                            return
+                        except Exception as exc2:
+                            self.protocol = ImageProtocol.HALFBLOCK
+                            self.notify(
+                                f"Sixel rendering failed ({exc2}); falling back to Half-block.",
+                                severity="warning",
+                            )
+                            self._update_status_bar()
+                    else:
+                        self.protocol = ImageProtocol.HALFBLOCK
+                        self.notify(
+                            f"Sixel rendering failed ({exc}); falling back to Half-block.",
+                            severity="warning",
+                        )
+                        self._update_status_bar()
+
+            self._render_halfblock_preview(ref, sel, mode)
         except Exception as exc:
+            self._show_text_preview()
             header.update(f"Preview unavailable: {left_name} vs {right_name}")
             body.update(f"Error rendering preview: {exc}")
 
@@ -389,6 +582,19 @@ class ReviewApp(App[None]):
         self.preview_idx = (self.preview_idx + 1) % len(PREVIEW_MODES)
         self._update_status_bar()
         self._render_preview()
+
+    def action_cycle_protocol(self) -> None:
+        if not textual_image_available():
+            self.notify(
+                "textual-image is not installed; using built-in Half-block renderer.",
+                severity="warning",
+            )
+            return
+        idx = PROTOCOL_CYCLE.index(self.protocol) if self.protocol in PROTOCOL_CYCLE else 0
+        self.protocol = PROTOCOL_CYCLE[(idx + 1) % len(PROTOCOL_CYCLE)]
+        self._update_status_bar()
+        self._render_preview()
+        self.notify(f"Switched image renderer to {self.protocol.value.upper()}.")
 
     def action_cycle_filter(self) -> None:
         self.filter_idx = (self.filter_idx + 1) % len(FILTER_MODES)

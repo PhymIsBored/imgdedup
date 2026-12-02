@@ -27,6 +27,7 @@ from imgdedup.db import DedupDB
 from imgdedup.io_utils import format_bytes
 from imgdedup.models import DLMode, MatchType, ReviewStatus, ScanProfile
 from imgdedup.pipeline import run_scan
+from imgdedup.preview import ImageProtocol, detect_image_protocol
 from imgdedup.verify_dl import DEFAULT_DINOV2_MODEL
 
 app = typer.Typer(
@@ -216,6 +217,15 @@ def review(
             help="Initial group filter: all|unreviewed|edited_text|exact|reencoded|flagged",
         ),
     ] = "all",
+    protocol: Annotated[
+        ImageProtocol,
+        typer.Option(
+            "--protocol",
+            "-P",
+            case_sensitive=False,
+            help="Image renderer: auto (Kitty -> Sixel -> Half-block) | kitty | sixel | halfblock.",
+        ),
+    ] = ImageProtocol.AUTO,
 ) -> None:
     """Open the interactive Textual TUI to inspect duplicates and flag files."""
     resolved = db.expanduser().resolve()
@@ -224,9 +234,12 @@ def review(
         console.print("Run [bold]imgdedup scan <dir>[/bold] first.")
         raise typer.Exit(code=1)
 
+    # Probe terminal capabilities (Kitty TGP -> Sixel -> Half-block) BEFORE Textual grabs stdin
+    active_protocol = detect_image_protocol(protocol, allow_probe=True)
+
     from imgdedup.tui import ReviewApp
 
-    tui = ReviewApp(resolved, initial_filter=filter_mode)
+    tui = ReviewApp(resolved, initial_filter=filter_mode, protocol=active_protocol)
     tui.run()
 
     with DedupDB(resolved) as store:

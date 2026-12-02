@@ -1,16 +1,118 @@
-"""Terminal truecolor half-block image & aligned diff-heatmap renderer for the TUI."""
+"""Terminal image & aligned diff-heatmap rendering (Kitty TGP -> Sixel -> Half-block fallback)."""
 
 from __future__ import annotations
 
+import importlib.util
 import math
+import sys
+from enum import Enum
 from pathlib import Path
 
 import cv2
 import numpy as np
+from PIL import Image as PILImage
 from rich.text import Text
 
 from imgdedup.io_utils import load_image_rgb
 from imgdedup.verify_cpu import align_pair_ransac
+
+
+class ImageProtocol(str, Enum):
+    """Terminal image rendering protocol."""
+
+    AUTO = "auto"
+    KITTY = "kitty"
+    SIXEL = "sixel"
+    HALFBLOCK = "halfblock"
+
+
+def textual_image_available() -> bool:
+    """Return True if the `textual-image` package is importable."""
+    return importlib.util.find_spec("textual_image") is not None
+
+
+def is_interactive_tty() -> bool:
+    """Return True when both stdin and stdout are attached to an interactive TTY."""
+    try:
+        return bool(
+            sys.__stdin__
+            and sys.__stdout__
+            and sys.__stdin__.isatty()
+            and sys.__stdout__.isatty()
+        )
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
+def ensure_probe_seeded() -> None:
+    """Seed textual-image's cached probe result if not already probed.
+
+    Prevents `textual_image` from trying to read stdin after Textual has already
+    started its input loop (or when running headless/non-TTY).
+    """
+    if not textual_image_available():
+        return
+    from textual_image._terminal import CellSize, TerminalCapabilities, probe_terminal
+
+    if not hasattr(probe_terminal, "_result"):
+        setattr(
+            probe_terminal,
+            "_result",
+            TerminalCapabilities(CellSize(10, 20), sixel=False, tgp=False),
+        )
+
+
+def detect_image_protocol(
+    preferred: ImageProtocol = ImageProtocol.AUTO,
+    *,
+    allow_probe: bool = True,
+) -> ImageProtocol:
+    """Resolve the active terminal image protocol: Kitty -> Sixel -> Half-block.
+
+    Must be called BEFORE Textual takes ownership of stdin when `allow_probe=True`.
+    """
+    if preferred == ImageProtocol.HALFBLOCK:
+        return ImageProtocol.HALFBLOCK
+
+    if not textual_image_available():
+        return ImageProtocol.HALFBLOCK
+
+    # Explicit Kitty or Sixel selection
+    if preferred in (ImageProtocol.KITTY, ImageProtocol.SIXEL):
+        if allow_probe and is_interactive_tty():
+            try:
+                from textual_image._terminal import probe_terminal
+
+                probe_terminal()
+            except Exception:
+                ensure_probe_seeded()
+        else:
+            ensure_probe_seeded()
+        return preferred
+
+    # AUTO mode: probe terminal capabilities (Kitty TGP -> Sixel -> Half-block)
+    if not allow_probe or not is_interactive_tty():
+        return ImageProtocol.HALFBLOCK
+
+    try:
+        from textual_image._terminal import probe_terminal
+
+        caps = probe_terminal()
+    except Exception:
+        ensure_probe_seeded()
+        return ImageProtocol.HALFBLOCK
+
+    if caps.tgp:
+        return ImageProtocol.KITTY
+    if caps.sixel:
+        return ImageProtocol.SIXEL
+    return ImageProtocol.HALFBLOCK
+
+
+def load_preview_pil(path: str | Path, *, max_dim: int = 1200) -> PILImage.Image:
+    """Decode an image via `load_image_rgb` (EXIF/JXL/HEIF/alpha safe) as a PIL RGB Image."""
+    rgb, _, _, _ = load_image_rgb(path, max_dim=max_dim)
+    return PILImage.fromarray(rgb, mode="RGB")
 
 
 def _fit_rgb(rgb: np.ndarray, max_cols: int, max_px_rows: int) -> np.ndarray:
@@ -61,7 +163,6 @@ def _compose_side_by_side(left: np.ndarray, right: np.ndarray, gap: int = 3) -> 
         if ih == target_h:
             return img
         top = (target_h - ih) // 2
-        bot = target_h - ih - top
         canvas = np.full((target_h, iw, 3), 24, dtype=np.uint8)
         canvas[top : top + ih, :] = img
         return canvas
@@ -107,13 +208,18 @@ def render_single_preview(
     return rgb_to_halfblock_text(fitted)
 
 
-def build_diff_overlay_rgb(path_a: str | Path, path_b: str | Path) -> tuple[np.ndarray, str]:
+def build_diff_overlay_rgb(
+    path_a: str | Path,
+    path_b: str | Path,
+    *,
+    max_dim: int = 640,
+) -> tuple[np.ndarray, str]:
     """Align image B onto image A and highlight differing regions (e.g. edited text) in red.
 
     Returns (overlay_rgb, alignment_note).
     """
-    rgb_a, _, _, _ = load_image_rgb(path_a, max_dim=512)
-    rgb_b, _, _, _ = load_image_rgb(path_b, max_dim=512)
+    rgb_a, _, _, _ = load_image_rgb(path_a, max_dim=max_dim)
+    rgb_b, _, _, _ = load_image_rgb(path_b, max_dim=max_dim)
 
     ha, wa = rgb_a.shape[:2]
     hb, wb = rgb_b.shape[:2]
@@ -159,6 +265,17 @@ def build_diff_overlay_rgb(path_a: str | Path, path_b: str | Path) -> tuple[np.n
     return overlay.astype(np.uint8), note
 
 
+def build_diff_overlay_pil(
+    path_a: str | Path,
+    path_b: str | Path,
+    *,
+    max_dim: int = 800,
+) -> tuple[PILImage.Image, str]:
+    """Return the aligned diff-heatmap overlay as a PIL RGB Image."""
+    overlay, note = build_diff_overlay_rgb(path_a, path_b, max_dim=max_dim)
+    return PILImage.fromarray(overlay, mode="RGB"), note
+
+
 def render_diff_preview(
     path_a: str | Path,
     path_b: str | Path,
@@ -166,9 +283,9 @@ def render_diff_preview(
     cols: int = 84,
     rows: int = 20,
 ) -> tuple[Text, str]:
-    """Render reference image on the left and diff-heatmap overlay on the right."""
+    """Render reference image on the left and diff-heatmap overlay on the right (half-block)."""
     rgb_a, _, _, _ = load_image_rgb(path_a, max_dim=480)
-    diff_rgb, note = build_diff_overlay_rgb(path_a, path_b)
+    diff_rgb, note = build_diff_overlay_rgb(path_a, path_b, max_dim=512)
 
     gap = 3
     pane_cols = max(12, (cols - gap) // 2)

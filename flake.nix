@@ -26,6 +26,7 @@
           scipy
           rich
           textual
+          textual-image
           typer
           blake3
         ];
