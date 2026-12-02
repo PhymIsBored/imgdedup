@@ -30,7 +30,6 @@
           pillow-heif
           pillow-jxl-plugin
           numpy
-          scipy
           rich
           textual
           textual-image
@@ -92,7 +91,15 @@
                   "imgdedup";
               version = "0.1.0";
               pyproject = true;
-              src = ./.;
+              src = nixpkgs.lib.fileset.toSource {
+                root = ./.;
+                fileset = nixpkgs.lib.fileset.unions [
+                  ./pyproject.toml
+                  ./README.md
+                  ./src
+                  ./tests
+                ];
+              };
 
               build-system = [ pySet.setuptools ];
 

@@ -116,9 +116,11 @@ DEFAULT_PREVIEW_MAX_DIM = 900
 DEFAULT_DIFF_MAX_DIM = 720
 
 _CACHE_LOCK = threading.Lock()
-_RGB_CACHE: OrderedDict[tuple[str, int, int], np.ndarray] = OrderedDict()
-_DIFF_CACHE: OrderedDict[tuple[str, int, str, int, int], tuple[np.ndarray, str]] = OrderedDict()
-_IN_FLIGHT_RGB: dict[tuple[str, int, int], threading.Event] = {}
+_RGB_CACHE: OrderedDict[tuple[str, int, int, int], np.ndarray] = OrderedDict()
+_DIFF_CACHE: OrderedDict[
+    tuple[str, int, int, str, int, int, int], tuple[np.ndarray, str]
+] = OrderedDict()
+_IN_FLIGHT_RGB: dict[tuple[str, int, int, int], threading.Event] = {}
 _RGB_CACHE_MAX = 48
 _DIFF_CACHE_MAX = 24
 DEFAULT_HALFBLOCK_MAX_DIM = 512
@@ -131,13 +133,22 @@ def clear_preview_caches() -> None:
         _DIFF_CACHE.clear()
 
 
-def _path_cache_id(path: str | Path) -> tuple[str, int]:
+def _path_cache_id(path: str | Path) -> tuple[str, int, int]:
     p = Path(path).expanduser().resolve()
     try:
-        mtime_ns = p.stat().st_mtime_ns
+        st = p.stat()
+        mtime_ns = st.st_mtime_ns
+        file_size = st.st_size
     except OSError:
         mtime_ns = 0
-    return str(p), mtime_ns
+        file_size = 0
+    return str(p), mtime_ns, file_size
+
+
+def _freeze_rgb(arr: np.ndarray) -> np.ndarray:
+    out = np.ascontiguousarray(arr, dtype=np.uint8)
+    out.setflags(write=False)
+    return out
 
 
 def _resize_max_dim(rgb: np.ndarray, max_dim: int) -> np.ndarray:
@@ -152,13 +163,16 @@ def _resize_max_dim(rgb: np.ndarray, max_dim: int) -> np.ndarray:
 
 def is_preview_cached(path: str | Path, *, max_dim: int = DEFAULT_PREVIEW_MAX_DIM) -> bool:
     """Return True if a usable decoded preview for `path` is already warm in the LRU cache."""
-    p_str, mtime_ns = _path_cache_id(path)
+    p_str, mtime_ns, file_size = _path_cache_id(path)
     with _CACHE_LOCK:
-        if (p_str, mtime_ns, max_dim) in _RGB_CACHE:
+        if (p_str, mtime_ns, file_size, max_dim) in _RGB_CACHE:
             return True
         return any(
-            k_path == p_str and k_mtime == mtime_ns and k_dim >= max_dim
-            for (k_path, k_mtime, k_dim) in _RGB_CACHE
+            k_path == p_str
+            and k_mtime == mtime_ns
+            and k_size == file_size
+            and k_dim >= max_dim
+            for (k_path, k_mtime, k_size, k_dim) in _RGB_CACHE
         )
 
 
@@ -169,16 +183,16 @@ def is_diff_cached(
     max_dim: int = DEFAULT_DIFF_MAX_DIM,
 ) -> bool:
     """Return True if the diff overlay for (path_a, path_b) is already warm in the LRU cache."""
-    pa, ma = _path_cache_id(path_a)
-    pb, mb = _path_cache_id(path_b)
+    pa, ma, sa = _path_cache_id(path_a)
+    pb, mb, sb = _path_cache_id(path_b)
     with _CACHE_LOCK:
-        return (pa, ma, pb, mb, max_dim) in _DIFF_CACHE
+        return (pa, ma, sa, pb, mb, sb, max_dim) in _DIFF_CACHE
 
 
 def load_cached_rgb(path: str | Path, *, max_dim: int = DEFAULT_PREVIEW_MAX_DIM) -> np.ndarray:
     """Load an RGB preview array with thread-safe LRU caching, in-flight dedup, and downscale reuse."""
-    p_str, mtime_ns = _path_cache_id(path)
-    exact_key = (p_str, mtime_ns, max_dim)
+    p_str, mtime_ns, file_size = _path_cache_id(path)
+    exact_key = (p_str, mtime_ns, file_size, max_dim)
 
     while True:
         wait_event: threading.Event | None = None
@@ -195,9 +209,14 @@ def load_cached_rgb(path: str | Path, *, max_dim: int = DEFAULT_PREVIEW_MAX_DIM)
             larger_key = None
             larger_dim = None
             for key in _RGB_CACHE:
-                if key[0] == p_str and key[1] == mtime_ns and key[2] > max_dim:
-                    if larger_dim is None or key[2] < larger_dim:
-                        larger_dim = key[2]
+                if (
+                    key[0] == p_str
+                    and key[1] == mtime_ns
+                    and key[2] == file_size
+                    and key[3] > max_dim
+                ):
+                    if larger_dim is None or key[3] < larger_dim:
+                        larger_dim = key[3]
                         larger_key = key
             if larger_key is not None:
                 base_rgb = _RGB_CACHE[larger_key]
@@ -205,7 +224,12 @@ def load_cached_rgb(path: str | Path, *, max_dim: int = DEFAULT_PREVIEW_MAX_DIM)
             else:
                 # If another thread is already decoding this file at >= max_dim, wait for it
                 for ikey, ev in _IN_FLIGHT_RGB.items():
-                    if ikey[0] == p_str and ikey[1] == mtime_ns and ikey[2] >= max_dim:
+                    if (
+                        ikey[0] == p_str
+                        and ikey[1] == mtime_ns
+                        and ikey[2] == file_size
+                        and ikey[3] >= max_dim
+                    ):
                         wait_event = ev
                         break
                 if wait_event is None:
@@ -217,7 +241,7 @@ def load_cached_rgb(path: str | Path, *, max_dim: int = DEFAULT_PREVIEW_MAX_DIM)
             continue
 
         if base_rgb is not None:
-            rgb = _resize_max_dim(base_rgb, max_dim)
+            rgb = _freeze_rgb(_resize_max_dim(base_rgb, max_dim))
             with _CACHE_LOCK:
                 _RGB_CACHE[exact_key] = rgb
                 _RGB_CACHE.move_to_end(exact_key)
@@ -226,7 +250,8 @@ def load_cached_rgb(path: str | Path, *, max_dim: int = DEFAULT_PREVIEW_MAX_DIM)
             return rgb
 
         try:
-            rgb, _, _, _ = load_image_rgb(p_str, max_dim=max_dim)
+            raw_rgb, _, _, _ = load_image_rgb(p_str, max_dim=max_dim)
+            rgb = _freeze_rgb(raw_rgb)
             with _CACHE_LOCK:
                 _RGB_CACHE[exact_key] = rgb
                 _RGB_CACHE.move_to_end(exact_key)
@@ -249,11 +274,11 @@ def load_preview_pil(path: str | Path, *, max_dim: int = DEFAULT_PREVIEW_MAX_DIM
 def _fit_rgb(rgb: np.ndarray, max_cols: int, max_px_rows: int) -> np.ndarray:
     """Resize RGB array to fit inside (max_cols, max_px_rows) keeping aspect ratio."""
     h, w = rgb.shape[:2]
-    max_cols = max(8, max_cols)
-    max_px_rows = max(8, max_px_rows)
+    max_cols = max(2, max_cols)
+    max_px_rows = max(2, max_px_rows)
     scale = min(max_cols / max(w, 1), max_px_rows / max(h, 1))
-    nw = max(2, int(round(w * scale)))
-    nh = max(2, int(round(h * scale)))
+    nw = max(2, min(max_cols, int(round(w * scale))))
+    nh = max(2, min(max_px_rows, int(round(h * scale))))
     # Ensure even pixel height for clean half-block pairing
     if nh % 2 == 1:
         nh = max(2, nh - 1)
@@ -317,9 +342,9 @@ def render_side_by_side(
     rgb_a = load_cached_rgb(path_a, max_dim=DEFAULT_HALFBLOCK_MAX_DIM)
     rgb_b = load_cached_rgb(path_b, max_dim=DEFAULT_HALFBLOCK_MAX_DIM)
 
-    gap = 3
-    pane_cols = max(12, (cols - gap) // 2)
-    pane_px_rows = max(10, rows * 2)
+    gap = 3 if cols >= 16 else 1
+    pane_cols = max(2, (cols - gap) // 2)
+    pane_px_rows = max(4, rows * 2)
 
     fa = _fit_rgb(rgb_a, pane_cols, pane_px_rows)
     fb = _fit_rgb(rgb_b, pane_cols, pane_px_rows)
@@ -349,9 +374,9 @@ def build_diff_overlay_rgb(
 
     Returns (overlay_rgb, alignment_note). Results are cached in an in-memory LRU cache.
     """
-    pa, ma = _path_cache_id(path_a)
-    pb, mb = _path_cache_id(path_b)
-    diff_key = (pa, ma, pb, mb, max_dim)
+    pa, ma, sa = _path_cache_id(path_a)
+    pb, mb, sb = _path_cache_id(path_b)
+    diff_key = (pa, ma, sa, pb, mb, sb, max_dim)
 
     with _CACHE_LOCK:
         cached = _DIFF_CACHE.get(diff_key)
@@ -428,7 +453,7 @@ def build_diff_overlay_rgb(
     overlay[:, :, 1] = np.clip(base[:, :, 1] * (1.0 - heat) + 35.0 * heat, 0, 255)
     overlay[:, :, 2] = np.clip(base[:, :, 2] * (1.0 - heat) + 95.0 * heat, 0, 255)
 
-    result = (overlay.astype(np.uint8), note)
+    result = (_freeze_rgb(overlay), note)
     with _CACHE_LOCK:
         _DIFF_CACHE[diff_key] = result
         _DIFF_CACHE.move_to_end(diff_key)
@@ -459,9 +484,9 @@ def render_diff_preview(
     rgb_a = load_cached_rgb(path_a, max_dim=DEFAULT_HALFBLOCK_MAX_DIM)
     diff_rgb, note = build_diff_overlay_rgb(path_a, path_b, max_dim=DEFAULT_HALFBLOCK_MAX_DIM)
 
-    gap = 3
-    pane_cols = max(12, (cols - gap) // 2)
-    pane_px_rows = max(10, rows * 2)
+    gap = 3 if cols >= 16 else 1
+    pane_cols = max(2, (cols - gap) // 2)
+    pane_px_rows = max(4, rows * 2)
 
     fa = _fit_rgb(rgb_a, pane_cols, pane_px_rows)
     fd = _fit_rgb(diff_rgb, pane_cols, pane_px_rows)

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import os
+import re
 from pathlib import Path
 from typing import Iterable
 
@@ -13,8 +15,19 @@ from PIL import Image, ImageFile, ImageOps
 
 # Keep Pillow strict so decoder stream errors (e.g., broken/truncated streams) never
 # silently produce mostly-black frames; load_image_rgb raises per-image decodermaxblock
-# for arithmetic-coded (SOF9) JPEGs and falls back to OpenCV on OSError.
+# (capped safely) for arithmetic-coded (SOF9) JPEGs and falls back to OpenCV on OSError.
 ImageFile.LOAD_TRUNCATED_IMAGES = False
+
+# Safe resource bounds against decompression bombs and oversized decoder buffers
+MAX_IMAGE_PIXELS = 89_478_485  # Matches Pillow's safe default (~89.5M px)
+MAX_DECODER_BLOCK_BYTES = 64 * 1024 * 1024  # 64 MiB cap per decoder stream
+MAX_CV2_FILE_BYTES = 128 * 1024 * 1024  # 128 MiB cap for OpenCV fallback buffer
+if Image.MAX_IMAGE_PIXELS is None or Image.MAX_IMAGE_PIXELS > MAX_IMAGE_PIXELS:
+    Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[@-Z\\-_])"
+)
 
 # Register optional modern format plugins (HEIF/AVIF, JPEG XL) when installed.
 try:
@@ -57,68 +70,177 @@ def is_supported_image(path: Path) -> bool:
     return path.suffix.lower() in SUPPORTED_EXTENSIONS
 
 
+def sanitize_for_terminal(text: str) -> str:
+    """Strip ANSI/OSC/DCS escape sequences and escape C0/C1 control chars for safe display."""
+    cleaned = _ANSI_ESCAPE_RE.sub("", text)
+    out: list[str] = []
+    for ch in cleaned:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F:
+            if ch == "\n":
+                out.append("\\n")
+            elif ch == "\r":
+                out.append("\\r")
+            elif ch == "\t":
+                out.append("\\t")
+            else:
+                out.append(f"\\x{code:02x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def discover_images(
     roots: Iterable[Path],
     *,
     recursive: bool = True,
     include_hidden: bool = False,
     exclude_dirs: set[str] | None = None,
+    errors: list[str] | None = None,
 ) -> list[Path]:
-    """Discover supported image files under one or more directories or file paths."""
+    """Discover supported regular image files under directories or file paths (never following symlinks)."""
     excluded = {".git", "__pycache__", "_imgdedup_quarantine"}
     if exclude_dirs:
         excluded.update(exclude_dirs)
 
+    def _record_err(msg: str) -> None:
+        if errors is not None:
+            errors.append(msg)
+
     found: dict[str, Path] = {}
     for raw_root in roots:
-        root = raw_root.expanduser().resolve()
-        if not root.exists():
+        expanded = raw_root.expanduser()
+        if expanded.is_symlink():
+            if not expanded.is_dir():
+                _record_err(f"Skipped symlinked file root: {expanded}")
+                continue
+        if not expanded.exists():
+            _record_err(f"Root path does not exist: {expanded}")
             continue
+        root = expanded.resolve()
         if root.is_file():
             if is_supported_image(root):
                 found[str(root)] = root
             continue
 
         if not recursive:
-            for entry in sorted(root.iterdir()):
+            try:
+                entries = sorted(root.iterdir())
+            except OSError as exc:
+                _record_err(f"Cannot read directory {root}: {exc}")
+                continue
+            for entry in entries:
                 if not include_hidden and entry.name.startswith("."):
+                    continue
+                if entry.is_symlink():
                     continue
                 if entry.is_file() and is_supported_image(entry):
                     resolved = entry.resolve()
                     found[str(resolved)] = resolved
             continue
 
-        for dirpath, dirnames, filenames in os.walk(root):
-            # Prune hidden and excluded directories in-place
+        def _on_walk_error(exc: OSError) -> None:
+            _record_err(f"Walk error at {getattr(exc, 'filename', root)}: {exc}")
+
+        for dirpath, dirnames, filenames in os.walk(
+            root, followlinks=False, onerror=_on_walk_error
+        ):
+            base = Path(dirpath)
+            # Prune hidden, excluded, and symlinked directories in-place
             dirnames[:] = sorted(
                 d
                 for d in dirnames
-                if d not in excluded and (include_hidden or not d.startswith("."))
+                if d not in excluded
+                and (include_hidden or not d.startswith("."))
+                and not (base / d).is_symlink()
             )
             for fname in sorted(filenames):
                 if not include_hidden and fname.startswith("."):
                     continue
-                fpath = Path(dirpath) / fname
-                if is_supported_image(fpath):
+                fpath = base / fname
+                if fpath.is_symlink():
+                    continue
+                if is_supported_image(fpath) and fpath.is_file():
                     resolved = fpath.resolve()
                     found[str(resolved)] = resolved
 
     return list(found.values())
 
 
-def compute_content_hash(path: Path, chunk_size: int = 1 << 20) -> str:
+def active_hash_prefix() -> str:
+    """Return the active content-hash prefix ('b3:' if blake3 is installed, else 'sha256:')."""
+    return "b3:" if _blake3_hasher is not None else "sha256:"
+
+
+def compute_content_hash(
+    path: Path,
+    chunk_size: int = 1 << 20,
+    *,
+    algorithm: str | None = None,
+) -> str:
     """Compute a fast cryptographic content hash (BLAKE3 if available, else SHA-256)."""
-    if _blake3_hasher is not None:
+    if algorithm == "sha256" or (algorithm is None and _blake3_hasher is None):
+        hasher = hashlib.sha256()
+        prefix = "sha256:"
+    elif algorithm in (None, "b3"):
+        if _blake3_hasher is None:
+            raise RuntimeError("blake3 is not installed to compute/verify b3: hashes")
         hasher = _blake3_hasher()
         prefix = "b3:"
     else:
-        hasher = hashlib.sha256()
-        prefix = "sha256:"
+        raise ValueError(f"Unsupported hash algorithm: {algorithm!r}")
 
     with path.open("rb") as fh:
         while chunk := fh.read(chunk_size):
             hasher.update(chunk)
     return prefix + hasher.hexdigest()
+
+
+def verify_content_hash(path: Path, expected: str) -> bool:
+    """Verify `path` matches a stored prefixed content hash ('b3:...' or 'sha256:...')."""
+    if ":" not in expected:
+        return False
+    prefix, _ = expected.split(":", 1)
+    if prefix not in ("b3", "sha256"):
+        return False
+    try:
+        actual = compute_content_hash(path, algorithm=prefix)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return hmac.compare_digest(actual, expected)
+
+
+def _normalize_high_bit_depth(img: Image.Image) -> Image.Image:
+    """Convert 16-bit/32-bit/float Pillow modes to uint8 'L' without clamping >255 to white."""
+    if img.mode.startswith("I;16"):
+        arr = np.asarray(img)
+        u8 = (np.clip(arr.astype(np.int64), 0, 65535) >> 8).astype(np.uint8)
+        return Image.fromarray(u8, mode="L")
+    if img.mode == "I":
+        arr = np.asarray(img, dtype=np.int64)
+        lo, hi = int(arr.min(initial=0)), int(arr.max(initial=0))
+        if lo >= 0 and hi <= 255:
+            u8 = arr.astype(np.uint8)
+        elif lo >= 0 and hi <= 65535:
+            u8 = (arr >> 8).astype(np.uint8)
+        elif hi > lo:
+            u8 = np.clip((arr - lo) * (255.0 / (hi - lo)), 0, 255).astype(np.uint8)
+        else:
+            u8 = np.zeros(arr.shape, dtype=np.uint8)
+        return Image.fromarray(u8, mode="L")
+    if img.mode == "F":
+        arr_f = np.nan_to_num(np.asarray(img, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        lo_f, hi_f = float(arr_f.min(initial=0.0)), float(arr_f.max(initial=0.0))
+        if lo_f >= 0.0 and hi_f <= 1.0:
+            u8 = np.clip(arr_f * 255.0, 0.0, 255.0).astype(np.uint8)
+        elif lo_f >= 0.0 and hi_f <= 255.0:
+            u8 = np.clip(arr_f, 0.0, 255.0).astype(np.uint8)
+        elif hi_f > lo_f:
+            u8 = np.clip((arr_f - lo_f) * (255.0 / (hi_f - lo_f)), 0.0, 255.0).astype(np.uint8)
+        else:
+            u8 = np.zeros(arr_f.shape, dtype=np.uint8)
+        return Image.fromarray(u8, mode="L")
+    return img
 
 
 def _load_image_rgb_cv2(
@@ -128,6 +250,13 @@ def _load_image_rgb_cv2(
     fmt_hint: str = "",
 ) -> tuple[np.ndarray, int, int, str] | None:
     """Fallback decoder using OpenCV (handles full-buffer JPEG / quirky web files)."""
+    try:
+        file_size = path.stat().st_size
+    except OSError:
+        return None
+    if file_size <= 0 or file_size > MAX_CV2_FILE_BYTES:
+        return None
+
     raw = np.fromfile(str(path), dtype=np.uint8)
     if raw.size == 0:
         return None
@@ -135,8 +264,12 @@ def _load_image_rgb_cv2(
     bgr = cv2.imdecode(raw, cv2.IMREAD_COLOR)
     if bgr is None or bgr.size == 0:
         return None
+    orig_h, orig_w = bgr.shape[:2]
+    if orig_w <= 0 or orig_h <= 0 or (orig_w * orig_h) > MAX_IMAGE_PIXELS:
+        raise ValueError(
+            f"Image exceeds safe pixel limit ({orig_w}x{orig_h} > {MAX_IMAGE_PIXELS} pixels)"
+        )
     rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-    orig_h, orig_w = rgb.shape[:2]
     if max_dim is not None and max(orig_w, orig_h) > max_dim:
         scale = max_dim / max(orig_w, orig_h)
         new_w = max(1, int(round(orig_w * scale)))
@@ -151,7 +284,7 @@ def load_image_rgb(
     *,
     max_dim: int | None = None,
 ) -> tuple[np.ndarray, int, int, str]:
-    """Load an image into an RGB uint8 NumPy array, handling EXIF rotation and alpha.
+    """Load an image into an RGB uint8 NumPy array, handling EXIF rotation, 16-bit modes, and alpha.
 
     Returns (rgb_array, original_width, original_height, format_str).
     """
@@ -166,20 +299,23 @@ def load_image_rgb(
         with Image.open(p) as img:
             fmt = (img.format or fmt_hint).upper()
             fmt_hint = fmt
+            raw_w, raw_h = img.size
+            if raw_w <= 0 or raw_h <= 0 or (raw_w * raw_h) > MAX_IMAGE_PIXELS:
+                raise ValueError(
+                    f"Image exceeds safe pixel limit ({raw_w}x{raw_h} > {MAX_IMAGE_PIXELS} pixels)"
+                )
             # Handle animated GIFs/WebP by reading the first frame
             if getattr(img, "is_animated", False):
                 img.seek(0)
             # Pillow's default 64 KiB decodermaxblock causes libjpeg's arithmetic (SOF9)
             # decoder to fail mid-stream on JPEGs > 64 KiB. Raising decodermaxblock
-            # per-image feeds the full compressed stream in one call without global mutation.
+            # per-image (with a hard memory cap) feeds compressed streams cleanly.
             if isinstance(img, ImageFile.ImageFile) and file_size > img.decodermaxblock:
-                if fmt in ("JPEG", "MPO"):
-                    img.decodermaxblock = file_size + 4096
-                else:
-                    img.decodermaxblock = min(file_size + 4096, 64 * 1024 * 1024)
+                img.decodermaxblock = min(file_size + 4096, MAX_DECODER_BLOCK_BYTES)
 
             img.load()
             img = ImageOps.exif_transpose(img)
+            img = _normalize_high_bit_depth(img)
             orig_w, orig_h = img.size
 
             if max_dim is not None and max(orig_w, orig_h) > max_dim:
@@ -188,7 +324,9 @@ def load_image_rgb(
                 new_h = max(1, int(round(orig_h * scale)))
                 img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
 
-            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+            if img.mode in ("RGBA", "LA", "PA", "RGBa") or (
+                img.mode == "P" and "transparency" in img.info
+            ):
                 rgba = img.convert("RGBA")
                 bg = Image.new("RGB", rgba.size, (255, 255, 255))
                 bg.paste(rgba, mask=rgba.split()[3])

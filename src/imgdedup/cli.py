@@ -8,6 +8,7 @@ import json
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -32,8 +33,8 @@ from rich.table import Table
 
 from imgdedup import __version__
 from imgdedup.db import DedupDB
-from imgdedup.io_utils import format_bytes
-from imgdedup.models import DLMode, MatchType, ReviewStatus, ScanProfile
+from imgdedup.io_utils import format_bytes, sanitize_for_terminal, verify_content_hash
+from imgdedup.models import DLMode, ImageRecord, MatchType, ReviewStatus, ScanProfile
 from imgdedup.pipeline import run_scan
 from imgdedup.preview import ImageProtocol, detect_image_protocol
 from imgdedup.verify_dl import (
@@ -41,6 +42,7 @@ from imgdedup.verify_dl import (
     BEST_GPU_DINOV2_MODEL,
     DEFAULT_DINOV2_MODEL,
     DLModelInfo,
+    check_dl_device_available,
     dl_backend_status,
     dl_device_info,
     has_gpu_accelerator,
@@ -48,6 +50,7 @@ from imgdedup.verify_dl import (
     has_torch_timm,
     list_curated_dl_models,
     list_timm_pretrained_models,
+    validate_dl_device,
 )
 
 
@@ -64,6 +67,15 @@ class ScanQuality(str, Enum):
     BEST_GPU = "best-gpu"
 
 
+class ReviewFilter(str, Enum):
+    ALL = "all"
+    UNREVIEWED = "unreviewed"
+    EDITED_TEXT = "edited_text"
+    EXACT = "exact"
+    REENCODED = "reencoded"
+    FLAGGED = "flagged"
+
+
 app = typer.Typer(
     name="imgdedup",
     help="Multi-path duplicate & edited-text image detector (flag first, delete later).",
@@ -74,6 +86,16 @@ app = typer.Typer(
 console = Console()
 
 _SQLITE_SUFFIXES = frozenset({".db", ".sqlite", ".sqlite3"})
+
+
+def _esc(val: Any) -> str:
+    """Sanitize terminal escapes and escape Rich markup for safe console output."""
+    return rich_escape(sanitize_for_terminal(str(val)))
+
+
+def _q(val: Any) -> str:
+    """Shell-quote and Rich-escape a path/argument for safe display in command hints."""
+    return _esc(shlex.quote(str(val)))
 
 
 def default_db_path() -> Path:
@@ -97,7 +119,73 @@ def _effective_db(ctx: typer.Context, sub_db: Path | None) -> Path | None:
 
 
 def _cmd_prefix(db: Path | None) -> str:
-    return f"imgdedup --db {db}" if db is not None else "imgdedup"
+    return f"imgdedup --db {shlex.quote(str(db))}" if db is not None else "imgdedup"
+
+
+def _same_or_sidecar_of_db(target: Path, db_path: Path) -> bool:
+    """Return True if `target` refers to `db_path` or its SQLite `-wal`/`-shm` sidecars."""
+    t_res = target.expanduser().resolve()
+    for cand in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+        if t_res == cand:
+            return True
+        if t_res.exists() and cand.exists():
+            try:
+                if os.path.samefile(t_res, cand):
+                    return True
+            except OSError:
+                pass
+    return False
+
+
+def _is_regular_existing_file(path: Path) -> bool:
+    """Return True iff `path` exists as a regular non-symlink file."""
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    return not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode)
+
+
+def _verify_file_matches_record(
+    path: Path,
+    rec: ImageRecord,
+    *,
+    check_hash: bool = True,
+) -> tuple[bool, str]:
+    """Verify `path` on disk still matches the scanned `ImageRecord` (TOCTOU guard)."""
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return False, "missing"
+    except OSError as exc:
+        return False, f"stat error: {exc}"
+
+    if stat.S_ISLNK(st.st_mode):
+        return False, "symlink"
+    if not stat.S_ISREG(st.st_mode):
+        return False, "non-regular file"
+    if st.st_size != rec.file_size or st.st_mtime_ns != rec.mtime_ns:
+        return False, "modified since scan"
+    if check_hash and rec.content_hash:
+        if not verify_content_hash(path, rec.content_hash):
+            return False, "content hash mismatch since scan"
+    return True, "ok"
+
+
+def _write_manifest_atomic(q_root: Path, entries: list[dict[str, str]]) -> Path:
+    """Atomically allocate a collision-free undo manifest JSON file inside `q_root`."""
+    payload = json.dumps({"created_at": time.time(), "files": entries}, indent=2)
+    ts = int(time.time())
+    counter = 0
+    while True:
+        name = f"undo_manifest_{ts}.json" if counter == 0 else f"undo_manifest_{ts}_{counter}.json"
+        cand = q_root / name
+        try:
+            with cand.open("x", encoding="utf-8") as fh:
+                fh.write(payload)
+            return cand
+        except FileExistsError:
+            counter += 1
 
 
 def _resolve_scan_preset(
@@ -162,13 +250,18 @@ def _resolve_scan_preset(
     )
 
 
-def _open_db(db_path: Path | None, must_exist: bool = False) -> DedupDB:
+def _open_db(
+    db_path: Path | None,
+    must_exist: bool = False,
+    *,
+    read_only: bool = False,
+) -> DedupDB:
     resolved = _resolve_db_path(db_path)
     if must_exist and not resolved.exists():
-        console.print(f"[red]Database not found:[/red] {resolved}")
+        console.print(f"[red]Database not found:[/red] {_esc(resolved)}")
         console.print("Run [bold]imgdedup scan <dir>[/bold] first.")
         raise typer.Exit(code=1)
-    return DedupDB(resolved)
+    return DedupDB(resolved, read_only=read_only)
 
 
 @app.callback()
@@ -308,7 +401,7 @@ def scan(
     ] = True,
     workers: Annotated[
         Optional[int],
-        typer.Option("--workers", "-j", help="Worker threads for image indexing."),
+        typer.Option("--workers", "-j", min=1, help="Worker threads for image indexing."),
     ] = None,
     json_out: Annotated[
         Optional[Path],
@@ -317,6 +410,46 @@ def scan(
 ) -> None:
     """Scan images using the multi-path pipeline and record duplicates in SQLite."""
     eff_db = _effective_db(ctx, db)
+    db_resolved = _resolve_db_path(eff_db)
+
+    # Validate scan roots exist and are readable BEFORE opening or mutating the database
+    for raw_p in paths:
+        exp = raw_p.expanduser()
+        if not exp.exists():
+            console.print(f"[red]Error:[/red] Scan path does not exist: {_esc(raw_p)}")
+            raise typer.Exit(code=1)
+        if exp.is_symlink() and not exp.is_dir():
+            console.print(
+                f"[red]Error:[/red] Refusing symlinked file root (pass the real path instead): {_esc(raw_p)}"
+            )
+            raise typer.Exit(code=1)
+        try:
+            if exp.is_dir():
+                os.listdir(exp)
+            else:
+                with exp.open("rb"):
+                    pass
+        except OSError as exc:
+            console.print(f"[red]Error:[/red] Cannot read {_esc(raw_p)}: {_esc(exc)}")
+            raise typer.Exit(code=1)
+
+    if json_out is not None:
+        j_res = json_out.expanduser().resolve()
+        if j_res.exists() and j_res.is_dir():
+            console.print(f"[red]Error:[/red] --json-out target is a directory: {_esc(j_res)}")
+            raise typer.Exit(code=2)
+        if _same_or_sidecar_of_db(j_res, db_resolved):
+            console.print(
+                f"[red]Error:[/red] Refusing to overwrite active SQLite database with JSON: {_esc(j_res)}"
+            )
+            raise typer.Exit(code=2)
+
+    try:
+        req_dev = validate_dl_device(dl_device)
+    except ValueError as exc:
+        console.print(f"[red]Error:[/red] {_esc(exc)}")
+        raise typer.Exit(code=1)
+
     (
         eff_quality,
         eff_dl,
@@ -335,37 +468,56 @@ def scan(
         exhaustive=exhaustive,
     )
 
-    if eff_quality in (ScanQuality.BEST, ScanQuality.BEST_GPU) and eff_dl != DLMode.OFF:
+    if eff_dl != DLMode.OFF:
         dl_ok, dl_desc = dl_backend_status(onnx_model, model_name=eff_dl_model)
-        if not dl_ok:
-            reason = f" ({dl_desc})" if dl_desc and dl_desc != "unavailable" else ""
-            shell_hint = "nix develop .#dl-cuda" if eff_quality == ScanQuality.BEST_GPU else "nix develop .#dl"
-            flag_label = "--best-gpu" if eff_quality == ScanQuality.BEST_GPU else "--best"
-            console.print(
-                f"[bold yellow]Warning:[/bold yellow] [bold]{flag_label}[/bold] requested, but deep-learning "
-                f"dependencies are unavailable{reason}. Continuing with exhaustive CPU + rotation "
-                f"matching. Run inside [bold cyan]{shell_hint}[/bold cyan] to enable Stage 4 DL."
-            )
-        elif (
-            eff_quality == ScanQuality.BEST_GPU
-            and onnx_model is None
-            and (dl_device or "auto").strip().lower() != "cpu"
-            and not has_gpu_accelerator()
-        ):
-            if dl_model is None:
-                eff_dl_model = BEST_DINOV2_MODEL
+        if dl_ok and onnx_model is None and req_dev not in ("auto", "cpu"):
+            if has_torch_timm():
+                dev_ok, dev_err = check_dl_device_available(req_dev)
+                if not dev_ok:
+                    console.print(f"[red]Error:[/red] {_esc(dev_err)}")
+                    raise typer.Exit(code=1)
+            elif not has_gpu_accelerator():
                 console.print(
-                    "[bold yellow]Warning:[/bold yellow] [bold]--best-gpu[/bold] requested, but no GPU "
-                    "accelerator is available in this PyTorch environment. Falling back to "
-                    f"[bold]{BEST_DINOV2_MODEL}[/bold] on CPU. For NVIDIA CUDA acceleration with "
-                    f"[bold]{BEST_GPU_DINOV2_MODEL}[/bold], run inside [bold cyan]nix develop .#dl-cuda[/bold cyan]."
+                    f"[red]Error:[/red] Requested --dl-device [bold]{_esc(req_dev)}[/bold], "
+                    "but no GPU accelerator is available in this PyTorch environment. "
+                    "Run inside [bold cyan]nix develop .#dl-cuda[/bold cyan] or pass --dl-device cpu."
                 )
-            else:
+                raise typer.Exit(code=1)
+
+        if eff_quality in (ScanQuality.BEST, ScanQuality.BEST_GPU):
+            if not dl_ok:
+                reason = f" ({_esc(dl_desc)})" if dl_desc and dl_desc != "unavailable" else ""
+                shell_hint = (
+                    "nix develop .#dl-cuda"
+                    if eff_quality == ScanQuality.BEST_GPU
+                    else "nix develop .#dl"
+                )
+                flag_label = "--best-gpu" if eff_quality == ScanQuality.BEST_GPU else "--best"
                 console.print(
-                    "[bold yellow]Warning:[/bold yellow] No GPU accelerator detected; running "
-                    f"[bold]{eff_dl_model}[/bold] on CPU. For NVIDIA CUDA acceleration, run inside "
-                    "[bold cyan]nix develop .#dl-cuda[/bold cyan]."
+                    f"[bold yellow]Warning:[/bold yellow] [bold]{flag_label}[/bold] requested, but deep-learning "
+                    f"dependencies are unavailable{reason}. Continuing with exhaustive CPU + rotation "
+                    f"matching. Run inside [bold cyan]{shell_hint}[/bold cyan] to enable Stage 4 DL."
                 )
+            elif (
+                eff_quality == ScanQuality.BEST_GPU
+                and onnx_model is None
+                and req_dev == "auto"
+                and not has_gpu_accelerator()
+            ):
+                if dl_model is None:
+                    eff_dl_model = BEST_DINOV2_MODEL
+                    console.print(
+                        "[bold yellow]Warning:[/bold yellow] [bold]--best-gpu[/bold] requested, but no GPU "
+                        "accelerator is available in this PyTorch environment. Falling back to "
+                        f"[bold]{_esc(BEST_DINOV2_MODEL)}[/bold] on CPU. For NVIDIA CUDA acceleration with "
+                        f"[bold]{_esc(BEST_GPU_DINOV2_MODEL)}[/bold], run inside [bold cyan]nix develop .#dl-cuda[/bold cyan]."
+                    )
+                else:
+                    console.print(
+                        "[bold yellow]Warning:[/bold yellow] No GPU accelerator detected; running "
+                        f"[bold]{_esc(eff_dl_model)}[/bold] on CPU. For NVIDIA CUDA acceleration, run inside "
+                        "[bold cyan]nix develop .#dl-cuda[/bold cyan]."
+                    )
 
     with _open_db(eff_db, must_exist=False) as store:
         with Progress(
@@ -404,20 +556,21 @@ def scan(
 
         summary = store.get_summary()
         if json_out is not None:
-            json_out.parent.mkdir(parents=True, exist_ok=True)
-            json_out.write_text(json.dumps(store.export_dict(), indent=2), encoding="utf-8")
+            j_res = json_out.expanduser().resolve()
+            j_res.parent.mkdir(parents=True, exist_ok=True)
+            j_res.write_text(json.dumps(store.export_dict(), indent=2), encoding="utf-8")
 
     # Display crisp summary
     by_t = summary["groups_by_type"]
     lines = [
-        f"[bold]Database:[/bold] {summary['db_path']}",
+        f"[bold]Database:[/bold] {_esc(summary['db_path'])}",
         f"[bold]Scanned:[/bold] {stats.total_files} images "
         f"({stats.indexed_files} newly indexed, {stats.cached_files} cached, {stats.failed_files} failed) "
         f"in [cyan]{stats.elapsed_seconds:.2f}s[/cyan]",
         f"[bold]Pipeline:[/bold] {stats.exact_pairs} exact pairs | "
         f"{stats.candidate_pairs} visual candidates -> {stats.cpu_verified_pairs} CPU verified | "
         f"DL escalated: {stats.dl_escalated_pairs} (confirmed: {stats.dl_confirmed_pairs})",
-        f"[bold]Quality:[/bold] {eff_quality.value}  |  [bold]DL Backend:[/bold] {stats.dl_backend_used}",
+        f"[bold]Quality:[/bold] {eff_quality.value}  |  [bold]DL Backend:[/bold] {_esc(stats.dl_backend_used)}",
         "",
         f"[bold]Duplicate Groups Found:[/bold] [bold yellow]{stats.total_groups}[/bold yellow]  "
         f"([green]exact={by_t['exact']}[/green], "
@@ -426,12 +579,12 @@ def scan(
         f"[yellow]similar_variant={by_t['similar_variant']}[/yellow])",
     ]
     if json_out is not None:
-        lines.append(f"[bold]JSON Report:[/bold] {json_out.resolve()}")
+        lines.append(f"[bold]JSON Report:[/bold] {_esc(json_out.expanduser().resolve())}")
 
     console.print(Panel("\n".join(lines), title="imgdedup scan complete", expand=False))
 
     if stats.total_groups > 0:
-        cmd = _cmd_prefix(eff_db)
+        cmd = _esc(_cmd_prefix(eff_db))
         console.print(
             "Next steps:\n"
             f"  • Interactive TUI review: [bold cyan]{cmd} review[/bold cyan]\n"
@@ -449,13 +602,14 @@ def review(
         typer.Option("--db", hidden=True),
     ] = None,
     filter_mode: Annotated[
-        str,
+        ReviewFilter,
         typer.Option(
             "--filter",
             "-f",
+            case_sensitive=False,
             help="Initial group filter: all|unreviewed|edited_text|exact|reencoded|flagged",
         ),
-    ] = "all",
+    ] = ReviewFilter.ALL,
     protocol: Annotated[
         ImageProtocol,
         typer.Option(
@@ -470,7 +624,7 @@ def review(
     eff_db = _effective_db(ctx, db)
     resolved = _resolve_db_path(eff_db)
     if not resolved.exists():
-        console.print(f"[red]Database not found:[/red] {resolved}")
+        console.print(f"[red]Database not found:[/red] {_esc(resolved)}")
         console.print("Run [bold]imgdedup scan <dir>[/bold] first.")
         raise typer.Exit(code=1)
 
@@ -479,14 +633,14 @@ def review(
 
     from imgdedup.tui import ReviewApp
 
-    tui = ReviewApp(resolved, initial_filter=filter_mode, protocol=active_protocol)
+    tui = ReviewApp(resolved, initial_filter=filter_mode.value, protocol=active_protocol)
     tui.run()
 
-    with DedupDB(resolved) as store:
+    with DedupDB(resolved, read_only=True) as store:
         summary = store.get_summary()
         del_count = summary["member_status_counts"]["delete"]
         if del_count > 0:
-            cmd = _cmd_prefix(eff_db)
+            cmd = _esc(_cmd_prefix(eff_db))
             console.print(
                 f"\n[bold]{del_count}[/bold] file(s) flagged for deletion "
                 f"({format_bytes(summary['flagged_delete_bytes'])}). "
@@ -504,12 +658,12 @@ def status(
 ) -> None:
     """Show summary of indexed images, duplicate groups, and review flags."""
     eff_db = _effective_db(ctx, db)
-    with _open_db(eff_db, must_exist=True) as store:
+    with _open_db(eff_db, must_exist=True, read_only=True) as store:
         s = store.get_summary()
 
     by_t = s["groups_by_type"]
     sc = s["member_status_counts"]
-    table = Table(title=f"imgdedup status ({s['db_path']})")
+    table = Table(title=f"imgdedup status ({_esc(s['db_path'])})")
     table.add_column("Metric", style="bold")
     table.add_column("Value")
 
@@ -526,7 +680,7 @@ def status(
         f"[yellow]unreviewed={sc['unreviewed']}[/yellow]  [dim]dismissed={sc['dismissed']}[/dim]",
     )
     table.add_row("Reclaimable (flagged)", format_bytes(s["flagged_delete_bytes"]))
-    table.add_row("Last DL backend", str(s["last_dl_backend"]))
+    table.add_row("Last DL backend", _esc(s["last_dl_backend"]))
     console.print(table)
 
 
@@ -556,7 +710,7 @@ def list_groups(
 ) -> None:
     """List detected duplicate groups and member review flags."""
     eff_db = _effective_db(ctx, db)
-    with _open_db(eff_db, must_exist=True) as store:
+    with _open_db(eff_db, must_exist=True, read_only=True) as store:
         groups = store.get_groups(
             match_type=match_type,
             only_unreviewed=unreviewed,
@@ -620,11 +774,11 @@ def list_groups(
             table.add_row(
                 str(idx),
                 f"[{flag_color}]{m.status.value.upper()}[/{flag_color}]",
-                rich_escape(m.image.path),
+                _esc(m.image.path),
                 f"{m.image.width}x{m.image.height}",
                 format_bytes(m.image.file_size),
-                m.image.img_format,
-                f"{m.best_match_type.value if m.best_match_type else '-'} ({m.verification_path})",
+                _esc(m.image.img_format),
+                f"{m.best_match_type.value if m.best_match_type else '-'} ({_esc(m.verification_path)})",
             )
         console.print(table)
 
@@ -674,10 +828,10 @@ def flag(
                 resolved = str(p.expanduser().resolve())
                 rec = store.get_image_by_path(resolved)
                 if rec is None or rec.id is None:
-                    console.print(f"[yellow]Not found in DB:[/yellow] {rich_escape(resolved)}")
+                    console.print(f"[yellow]Not found in DB:[/yellow] {_esc(resolved)}")
                     continue
                 store.set_flag(rec.id, status_val)
-                console.print(f"Set [bold]{status_val.value}[/bold]: {rich_escape(resolved)}")
+                console.print(f"Set [bold]{status_val.value}[/bold]: {_esc(resolved)}")
                 changed += 1
 
         for gid in dismiss_group or []:
@@ -686,12 +840,7 @@ def flag(
             changed += n
 
         if auto_exact:
-            total_kept = 0
-            total_flagged = 0
-            for grp in store.get_groups():
-                k, f = store.flag_exact_duplicates_in_group(grp.group_id)
-                total_kept += k
-                total_flagged += f
+            total_kept, total_flagged = store.flag_all_exact_duplicates()
             console.print(
                 f"Auto-flagged exact duplicates: kept [green]{total_kept}[/green], "
                 f"flagged [red]{total_flagged}[/red] for deletion."
@@ -746,41 +895,67 @@ def apply(
     eff_db = _effective_db(ctx, db)
     with _open_db(eff_db, must_exist=True) as store:
         groups = store.get_groups()
-        to_process: list[tuple[int, Path, int, int]] = []  # (group_id, path, image_id, size)
-        blocked_groups: list[int] = []
+        to_process: list[tuple[int, Path, ImageRecord]] = []
+        blocked_all_flagged: list[int] = []
+        blocked_no_survivor: list[int] = []
 
         for g in groups:
             flagged_members = [m for m in g.members if m.status == ReviewStatus.DELETE]
             if not flagged_members:
                 continue
-            if len(flagged_members) == len(g.members) and not allow_delete_all:
-                blocked_groups.append(g.group_id)
+            non_flagged = [m for m in g.members if m.status != ReviewStatus.DELETE]
+            if not non_flagged and not allow_delete_all:
+                blocked_all_flagged.append(g.group_id)
                 continue
+            if not allow_delete_all:
+                surviving_on_disk = sum(
+                    1 for m in non_flagged if _is_regular_existing_file(Path(m.image.path))
+                )
+                if surviving_on_disk == 0:
+                    blocked_no_survivor.append(g.group_id)
+                    continue
             for m in flagged_members:
                 assert m.image.id is not None
-                to_process.append((g.group_id, Path(m.image.path), m.image.id, m.image.file_size))
+                to_process.append((g.group_id, Path(m.image.path), m.image))
 
-        if blocked_groups:
+        if blocked_all_flagged:
             console.print(
-                f"[bold yellow]Safety guard:[/bold yellow] skipped group(s) {blocked_groups} "
+                f"[bold yellow]Safety guard:[/bold yellow] skipped group(s) {blocked_all_flagged} "
                 f"because ALL members are flagged DELETE. Keep at least one file per group "
                 f"or pass [bold]--allow-delete-all[/bold]."
+            )
+        if blocked_no_survivor:
+            console.print(
+                f"[bold yellow]Safety guard:[/bold yellow] skipped group(s) {blocked_no_survivor} "
+                f"because NO unflagged surviving copy exists on disk. Re-scan or verify backups, "
+                f"or pass [bold]--allow-delete-all[/bold] to override."
             )
 
         if not to_process:
             console.print("[dim]No files queued for deletion.[/dim]")
             return
 
-        total_bytes = sum(sz for _, _, _, sz in to_process)
-        action_label = "PERMANENT DELETE" if permanent else f"QUARANTINE -> {quarantine.resolve()}"
+        total_bytes = sum(rec.file_size for _, _, rec in to_process)
+        q_root = quarantine.expanduser().resolve()
+        action_label = "PERMANENT DELETE" if permanent else f"QUARANTINE -> {_esc(q_root)}"
 
         table = Table(title=f"Pending actions ({action_label})")
         table.add_column("Group", justify="right")
         table.add_column("File", overflow="fold")
         table.add_column("Size", justify="right")
-        for gid, fpath, _, fsize in to_process:
-            exists_tag = "" if fpath.exists() else " [red](missing on disk)[/red]"
-            table.add_row(f"#{gid}", f"{rich_escape(str(fpath))}{exists_tag}", format_bytes(fsize))
+        for gid, fpath, rec in to_process:
+            ok, reason = _verify_file_matches_record(fpath, rec, check_hash=False)
+            if ok:
+                status_tag = ""
+            elif reason == "missing":
+                status_tag = " [red](missing on disk)[/red]"
+            else:
+                status_tag = f" [yellow]({_esc(reason)} — will skip)[/yellow]"
+            table.add_row(
+                f"#{gid}",
+                f"{_esc(fpath)}{status_tag}",
+                format_bytes(rec.file_size),
+            )
         console.print(table)
         console.print(
             f"Total: [bold red]{len(to_process)}[/bold red] file(s), "
@@ -788,11 +963,11 @@ def apply(
         )
 
         if not execute:
-            cmd = _cmd_prefix(eff_db)
+            cmd = _esc(_cmd_prefix(eff_db))
             console.print(
                 "\n[bold cyan]DRY RUN[/bold cyan] — no files were modified.\n"
                 f"Re-run with [bold]{cmd} apply --execute[/bold]"
-                + (" --permanent" if permanent else f" --quarantine {quarantine}")
+                + (" --permanent" if permanent else f" --quarantine {_q(quarantine)}")
                 + " to apply."
             )
             return
@@ -801,53 +976,97 @@ def apply(
             confirm_msg = (
                 f"PERMANENTLY DELETE {len(to_process)} file(s) ({format_bytes(total_bytes)})?"
                 if permanent
-                else f"Move {len(to_process)} file(s) ({format_bytes(total_bytes)}) to {quarantine}?"
+                else f"Move {len(to_process)} file(s) ({format_bytes(total_bytes)}) to {sanitize_for_terminal(str(quarantine))}?"
             )
             if not typer.confirm(confirm_msg, default=False):
                 console.print("Cancelled.")
                 raise typer.Exit(code=0)
 
         manifest_entries: list[dict[str, str]] = []
-        q_root = quarantine.expanduser().resolve()
         if not permanent:
             q_root.mkdir(parents=True, exist_ok=True)
 
         applied = 0
-        for gid, fpath, img_id, _ in to_process:
-            if not fpath.exists():
-                store.delete_image_record(img_id)
-                continue
+        skipped = 0
+        manifest_path: Path | None = None
+        try:
+            for gid, fpath, rec in to_process:
+                assert rec.id is not None
+                ok, reason = _verify_file_matches_record(fpath, rec, check_hash=True)
+                if not ok:
+                    if reason == "missing":
+                        store.delete_image_record(rec.id)
+                    else:
+                        console.print(
+                            f"[bold yellow]Skipping[/bold yellow] {_esc(fpath)}: "
+                            f"{_esc(reason)} (re-scan to update)."
+                        )
+                        skipped += 1
+                    continue
 
-            if permanent:
-                fpath.unlink()
-            else:
-                rel = fpath.as_posix().lstrip("/")
-                dest = q_root / rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                # Avoid colliding if an earlier quarantine run moved same path
-                if dest.exists():
-                    stem = dest.stem
-                    suffix = dest.suffix
-                    dest = dest.with_name(f"{stem}_{int(time.time())}{suffix}")
-                shutil.move(str(fpath), str(dest))
-                manifest_entries.append({"original": str(fpath), "quarantined": str(dest)})
+                if permanent:
+                    try:
+                        fpath.unlink()
+                    except OSError as exc:
+                        console.print(
+                            f"[red]Failed to delete[/red] {_esc(fpath)}: {_esc(exc)}"
+                        )
+                        skipped += 1
+                        continue
+                else:
+                    if not fpath.is_absolute() or ".." in fpath.parts:
+                        console.print(
+                            f"[bold yellow]Skipping unsafe path:[/bold yellow] {_esc(fpath)}"
+                        )
+                        skipped += 1
+                        continue
+                    rel = fpath.as_posix().lstrip("/")
+                    dest = q_root / rel
+                    if not dest.resolve(strict=False).is_relative_to(q_root):
+                        console.print(
+                            f"[bold yellow]Skipping path escaping quarantine root:[/bold yellow] {_esc(fpath)}"
+                        )
+                        skipped += 1
+                        continue
+                    try:
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        # Collision-free destination naming (handles same-second runs & broken symlinks)
+                        if dest.exists() or dest.is_symlink():
+                            ts = int(time.time())
+                            counter = 0
+                            while True:
+                                tag = f"_{ts}" if counter == 0 else f"_{ts}_{counter}"
+                                cand = dest.with_name(f"{dest.stem}{tag}{dest.suffix}")
+                                if not cand.exists() and not cand.is_symlink():
+                                    dest = cand
+                                    break
+                                counter += 1
+                        shutil.move(str(fpath), str(dest))
+                    except OSError as exc:
+                        console.print(
+                            f"[red]Failed to quarantine[/red] {_esc(fpath)}: {_esc(exc)}"
+                        )
+                        skipped += 1
+                        continue
+                    manifest_entries.append({"original": str(fpath), "quarantined": str(dest)})
 
-            store.delete_image_record(img_id)
-            applied += 1
+                store.delete_image_record(rec.id)
+                applied += 1
+        finally:
+            if not permanent and manifest_entries:
+                manifest_path = _write_manifest_atomic(q_root, manifest_entries)
 
-        if not permanent and manifest_entries:
-            manifest_path = q_root / f"undo_manifest_{int(time.time())}.json"
-            manifest_path.write_text(
-                json.dumps({"created_at": time.time(), "files": manifest_entries}, indent=2),
-                encoding="utf-8",
-            )
+        skip_note = f" (skipped {skipped})" if skipped else ""
+        if permanent:
+            console.print(f"[green]Permanently deleted {applied} file(s){skip_note}.[/green]")
+        elif manifest_path is not None:
             console.print(
-                f"[green]Moved {applied} file(s) to quarantine.[/green]\n"
-                f"Undo manifest written to: [bold]{manifest_path}[/bold]\n"
-                f"To restore: [bold cyan]imgdedup undo {manifest_path}[/bold cyan]"
+                f"[green]Moved {applied} file(s) to quarantine{skip_note}.[/green]\n"
+                f"Undo manifest written to: [bold]{_esc(manifest_path)}[/bold]\n"
+                f"To restore: [bold cyan]imgdedup undo {_q(manifest_path)}[/bold cyan]"
             )
         else:
-            console.print(f"[green]Permanently deleted {applied} file(s).[/green]")
+            console.print(f"[green]Moved {applied} file(s) to quarantine{skip_note}.[/green]")
 
 
 @app.command()
@@ -859,24 +1078,63 @@ def undo(
 ) -> None:
     """Restore quarantined files back to their original locations."""
     mpath = manifest.expanduser().resolve()
-    if not mpath.exists():
-        console.print(f"[red]Manifest not found:[/red] {mpath}")
+    if not mpath.is_file():
+        console.print(f"[red]Manifest not found:[/red] {_esc(mpath)}")
         raise typer.Exit(code=1)
 
-    data = json.loads(mpath.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(mpath.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        console.print(f"[red]Failed to parse manifest[/red] {_esc(mpath)}: {_esc(exc)}")
+        raise typer.Exit(code=1)
+
+    if not isinstance(data, dict) or not isinstance(data.get("files"), list):
+        console.print(f"[red]Invalid manifest format:[/red] {_esc(mpath)}")
+        raise typer.Exit(code=1)
+
+    q_root = mpath.parent.resolve()
     restored = 0
-    for entry in data.get("files", []):
-        src = Path(entry["quarantined"])
+    for entry in data["files"]:
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("quarantined"), str)
+            or not isinstance(entry.get("original"), str)
+        ):
+            console.print("[yellow]Skipping malformed manifest entry.[/yellow]")
+            continue
+
+        src_raw = Path(entry["quarantined"])
         dst = Path(entry["original"])
-        if not src.exists():
-            console.print(f"[yellow]Missing in quarantine:[/yellow] {src}")
+
+        if src_raw.is_symlink():
+            console.print(
+                f"[bold yellow]Refusing symlink in quarantine:[/bold yellow] {_esc(src_raw)}"
+            )
             continue
-        if dst.exists():
-            console.print(f"[yellow]Destination already exists, skipping:[/yellow] {dst}")
+        src = src_raw.resolve(strict=False)
+        if not src.is_relative_to(q_root):
+            console.print(
+                f"[bold yellow]Refusing manifest path outside quarantine dir:[/bold yellow] {_esc(src_raw)}"
+            )
             continue
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(src), str(dst))
-        restored += 1
+        if not src.is_file():
+            console.print(f"[yellow]Missing in quarantine:[/yellow] {_esc(src)}")
+            continue
+        if not dst.is_absolute() or ".." in dst.parts:
+            console.print(
+                f"[bold yellow]Refusing unsafe restore destination:[/bold yellow] {_esc(dst)}"
+            )
+            continue
+        if dst.exists() or dst.is_symlink():
+            console.print(f"[yellow]Destination already exists, skipping:[/yellow] {_esc(dst)}")
+            continue
+
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dst))
+            restored += 1
+        except OSError as exc:
+            console.print(f"[red]Failed to restore[/red] {_esc(dst)}: {_esc(exc)}")
 
     console.print(f"[green]Restored {restored} file(s).[/green]")
 
@@ -908,6 +1166,7 @@ def export(
 ) -> None:
     """Export the active state database (selected via global --db) as a reloadable SQLite snapshot (.db) or JSON report."""
     eff_db = _effective_db(ctx, db)
+    db_resolved = _resolve_db_path(eff_db)
     resolved_fmt = fmt
     if resolved_fmt == ExportFormat.AUTO:
         if output is not None and output.suffix.lower() in _SQLITE_SUFFIXES:
@@ -919,39 +1178,69 @@ def export(
         if output is None:
             console.print("[red]Error:[/red] Pass [bold]-o <path.db>[/bold] when exporting a SQLite database.")
             raise typer.Exit(code=2)
-        with _open_db(eff_db, must_exist=True) as store:
-            dest = store.backup_to(output)
+        out_res = output.expanduser().resolve()
+        if out_res.exists() and out_res.is_dir():
+            console.print(f"[red]Error:[/red] Export destination is a directory: {_esc(out_res)}")
+            raise typer.Exit(code=2)
+        with _open_db(eff_db, must_exist=True, read_only=True) as store:
+            dest = store.backup_to(out_res)
         console.print(
-            f"[green]Exported SQLite database to[/green] {dest}\n"
-            f"Use it directly with: [bold cyan]imgdedup --db {dest} review[/bold cyan]"
+            f"[green]Exported SQLite database to[/green] {_esc(dest)}\n"
+            f"Use it directly with: [bold cyan]imgdedup --db {_q(dest)} review[/bold cyan]"
         )
         return
 
-    with _open_db(eff_db, must_exist=True) as store:
+    if output is not None:
+        out_res = output.expanduser().resolve()
+        if out_res.exists() and out_res.is_dir():
+            console.print(f"[red]Error:[/red] Export destination is a directory: {_esc(out_res)}")
+            raise typer.Exit(code=2)
+        if _same_or_sidecar_of_db(out_res, db_resolved):
+            console.print(
+                f"[red]Error:[/red] Refusing to overwrite active SQLite database with JSON: {_esc(out_res)}"
+            )
+            raise typer.Exit(code=2)
+
+    with _open_db(eff_db, must_exist=True, read_only=True) as store:
         payload = json.dumps(store.export_dict(), indent=2)
     if output is not None:
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(payload, encoding="utf-8")
-        console.print(f"[green]Exported JSON report to[/green] {output.resolve()}")
+        out_res = output.expanduser().resolve()
+        out_res.parent.mkdir(parents=True, exist_ok=True)
+        out_res.write_text(payload, encoding="utf-8")
+        console.print(f"[green]Exported JSON report to[/green] {_esc(out_res)}")
     else:
         print(payload)
 
 
 def _make_pager() -> tuple[Any, bool]:
-    """Return `(rich.pager.Pager, use_styles)` using `$PAGER` or `less -R`."""
-    from rich.pager import Pager, SystemPager
+    """Return `(rich.pager.Pager, use_styles)` using `$PAGER` or `less -R`, never invoking a shell."""
+    from rich.pager import Pager
 
+    cmd: list[str] | None = None
     pager_env = os.environ.get("PAGER", "").strip()
     if pager_env:
-        cmd = shlex.split(pager_env)
-    elif shutil.which("less"):
+        try:
+            parsed = shlex.split(pager_env)
+        except ValueError:
+            parsed = []
+        if parsed and parsed[0] and shutil.which(parsed[0]):
+            cmd = parsed
+
+    if cmd is None and shutil.which("less"):
         cmd = ["less", "-R"]
-    else:
-        return SystemPager(), False
+
+    if cmd is None:
+
+        class _StdoutFallbackPager(Pager):
+            def show(self, content: str) -> None:
+                sys.stdout.write(content)
+                sys.stdout.flush()
+
+        return _StdoutFallbackPager(), False
 
     use_styles = True
     env = os.environ.copy()
-    exe_name = Path(cmd[0]).name if cmd else ""
+    exe_name = Path(cmd[0]).name
     if exe_name == "less":
         less_flags = env.get("LESS", "")
         if "R" not in less_flags:
@@ -964,7 +1253,24 @@ def _make_pager() -> tuple[Any, bool]:
             try:
                 subprocess.run(cmd, input=content, text=True, env=env, check=False)
             except OSError:
-                SystemPager().show(content)
+                if exe_name != "less" and shutil.which("less"):
+                    try:
+                        less_env = os.environ.copy()
+                        lf = less_env.get("LESS", "")
+                        if "R" not in lf:
+                            less_env["LESS"] = f"{lf}R"
+                        subprocess.run(
+                            ["less", "-R"],
+                            input=content,
+                            text=True,
+                            env=less_env,
+                            check=False,
+                        )
+                        return
+                    except OSError:
+                        pass
+                sys.stdout.write(content)
+                sys.stdout.flush()
 
     return _SubprocessPager(), use_styles
 
@@ -1066,20 +1372,20 @@ def list_models(
         with _pager_ctx(use_pager):
             if timm_ok:
                 if not timm_matches:
-                    console.print(f"[dim]No pretrained timm models match '{rich_escape(pattern)}'.[/dim]")
+                    console.print(f"[dim]No pretrained timm models match '{_esc(pattern)}'.[/dim]")
                     return
                 console.print(
                     f"[bold]Matching pretrained timm models[/bold] "
-                    f"([cyan]{len(timm_matches)}[/cyan] for [bold]{rich_escape(pattern)}[/bold]):"
+                    f"([cyan]{len(timm_matches)}[/cyan] for [bold]{_esc(pattern)}[/bold]):"
                 )
-                console.print(Columns([rich_escape(m) for m in timm_matches], equal=False, expand=False))
+                console.print(Columns([_esc(m) for m in timm_matches], equal=False, expand=False))
                 return
 
             if curated_matches:
                 for m in curated_matches:
-                    console.print(f"  [cyan]{rich_escape(m.name)}[/cyan] — {m.features}")
+                    console.print(f"  [cyan]{_esc(m.name)}[/cyan] — {_esc(m.features)}")
             else:
-                console.print(f"[dim]No curated models match '{rich_escape(pattern)}'.[/dim]")
+                console.print(f"[dim]No curated models match '{_esc(pattern)}'.[/dim]")
             console.print(
                 "[yellow]Note:[/yellow] Install DL dependencies ([bold cyan]nix develop .#dl[/bold cyan]) "
                 "to search all pretrained timm backbones."
@@ -1134,7 +1440,7 @@ def list_models(
         if timm_ok:
             if device_type != "cpu":
                 gpu_label = gpu_name or device_type.upper()
-                timm_tag = f"[green]available ({device_type.upper()}: {rich_escape(gpu_label)})[/green]"
+                timm_tag = f"[green]available ({device_type.upper()}: {_esc(gpu_label)})[/green]"
             else:
                 timm_tag = "[green]available[/green] [dim](CPU only — use nix develop .#dl-cuda for NVIDIA GPU)[/dim]"
         else:
@@ -1168,4 +1474,4 @@ def list_models(
             f"([cyan]{len(extra_timm)}[/cyan] models; ViTs use global+patch tokens, "
             "CNNs use global cosine only; default thresholds are tuned for DINOv2):"
         )
-        console.print(Columns([rich_escape(m) for m in extra_timm], equal=False, expand=False))
+        console.print(Columns([_esc(m) for m in extra_timm], equal=False, expand=False))

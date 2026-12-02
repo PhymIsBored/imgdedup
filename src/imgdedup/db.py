@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote as url_quote
 
 import numpy as np
 
@@ -132,16 +135,53 @@ def _row_to_image(row: sqlite3.Row) -> ImageRecord:
     )
 
 
+def _primary_match_type(present_types: set[MatchType]) -> MatchType:
+    if present_types == {MatchType.EXACT}:
+        return MatchType.EXACT
+    if MatchType.EDITED_TEXT in present_types:
+        return MatchType.EDITED_TEXT
+    if MatchType.SIMILAR_VARIANT in present_types:
+        return MatchType.SIMILAR_VARIANT
+    return MatchType.REENCODED
+
+
 class DedupDB:
     """SQLite database manager for imgdedup scan state and review flags."""
 
-    def __init__(self, db_path: Path | str) -> None:
+    def __init__(self, db_path: Path | str, *, read_only: bool = False) -> None:
         self.db_path = Path(db_path).expanduser().resolve()
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(self.db_path))
-        self.conn.row_factory = sqlite3.Row
-        self.conn.executescript(SCHEMA_SQL)
-        self.set_meta("schema_version", SCHEMA_VERSION)
+        self.read_only = read_only
+        if read_only:
+            uri = f"file:{url_quote(str(self.db_path), safe='/')}?mode=ro"
+            self.conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+            self.conn.row_factory = sqlite3.Row
+            self.conn.execute("PRAGMA busy_timeout = 5000")
+            self.conn.execute("PRAGMA query_only = ON")
+            self._validate_existing_schema()
+        else:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self.conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+            self.conn.row_factory = sqlite3.Row
+            self.conn.execute("PRAGMA busy_timeout = 5000")
+            self._validate_existing_schema()
+            self.conn.executescript(SCHEMA_SQL)
+            self.conn.execute("PRAGMA foreign_keys = ON")
+            self.conn.execute("PRAGMA busy_timeout = 5000")
+            if self.get_meta("schema_version") is None:
+                self.set_meta("schema_version", SCHEMA_VERSION)
+
+    def _validate_existing_schema(self) -> None:
+        row = self.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='meta'"
+        ).fetchone()
+        if row is None:
+            return
+        ver = self.get_meta("schema_version")
+        if ver is not None and ver != SCHEMA_VERSION:
+            self.conn.close()
+            raise RuntimeError(
+                f"Unsupported imgdedup database schema_version={ver!r} (expected {SCHEMA_VERSION!r})."
+            )
 
     def close(self) -> None:
         self.conn.close()
@@ -183,6 +223,10 @@ class DedupDB:
 
     def upsert_image(self, rec: ImageRecord) -> int:
         now = time.time()
+        existing = self.conn.execute(
+            "SELECT id, file_size, mtime_ns FROM images WHERE path = ?",
+            (rec.path,),
+        ).fetchone()
         cur = self.conn.execute(
             """
             INSERT INTO images (
@@ -234,6 +278,13 @@ class DedupDB:
         )
         row = self.conn.execute("SELECT id FROM images WHERE path = ?", (rec.path,)).fetchone()
         img_id = int(row["id"]) if row else int(cur.lastrowid)
+        # If an existing file at this path changed on disk, invalidate stale DL embeddings and review flags
+        if existing is not None and (
+            int(existing["file_size"]) != rec.file_size
+            or int(existing["mtime_ns"]) != rec.mtime_ns
+        ):
+            self.conn.execute("DELETE FROM dl_embeddings WHERE image_id = ?", (img_id,))
+            self.conn.execute("DELETE FROM review_flags WHERE image_id = ?", (img_id,))
         rec.id = img_id
         return img_id
 
@@ -249,26 +300,67 @@ class DedupDB:
         to_delete = [int(r["id"]) for r in existing if str(r["path"]) not in active_paths]
         if not to_delete:
             return 0
-        self.conn.executemany("DELETE FROM images WHERE id = ?", [(i,) for i in to_delete])
-        self.conn.commit()
+        with self.conn:
+            self.conn.executemany("DELETE FROM images WHERE id = ?", [(i,) for i in to_delete])
         return len(to_delete)
 
     def delete_image_record(self, image_id: int) -> None:
-        """Remove an image record after file deletion/quarantine and clean singleton groups."""
-        self.conn.execute("DELETE FROM images WHERE id = ?", (image_id,))
-        # Clean up any group that now has fewer than 2 remaining members
-        self.conn.execute(
-            """
-            DELETE FROM groups
-            WHERE group_id IN (
-                SELECT g.group_id FROM groups g
-                LEFT JOIN group_members gm ON g.group_id = gm.group_id
-                GROUP BY g.group_id
-                HAVING COUNT(gm.image_id) < 2
+        """Remove an image record after file deletion/quarantine and refresh/clean affected groups."""
+        grp_row = self.conn.execute(
+            "SELECT group_id FROM group_members WHERE image_id = ?",
+            (image_id,),
+        ).fetchone()
+        affected_gid = int(grp_row["group_id"]) if grp_row is not None else None
+
+        with self.conn:
+            self.conn.execute("DELETE FROM images WHERE id = ?", (image_id,))
+
+            if affected_gid is not None:
+                rem_rows = self.conn.execute(
+                    "SELECT image_id FROM group_members WHERE group_id = ?",
+                    (affected_gid,),
+                ).fetchall()
+                rem_ids = [int(r["image_id"]) for r in rem_rows]
+                if len(rem_ids) < 2:
+                    self.conn.execute("DELETE FROM groups WHERE group_id = ?", (affected_gid,))
+                else:
+                    pair_rows = self.conn.execute(
+                        """
+                        SELECT m.match_type, m.confidence
+                        FROM matches m
+                        JOIN group_members gma ON gma.image_id = m.id_a AND gma.group_id = ?
+                        JOIN group_members gmb ON gmb.image_id = m.id_b AND gmb.group_id = ?
+                        """,
+                        (affected_gid, affected_gid),
+                    ).fetchall()
+                    # Recompute group metadata when remaining direct edges exist.
+                    # If the deleted member was a star-graph hub (e.g. Stage 1 exact rep),
+                    # keep the group intact as long as >= 2 members remain.
+                    if pair_rows:
+                        present_types = {MatchType(r["match_type"]) for r in pair_rows}
+                        primary = _primary_match_type(present_types)
+                        confs = [float(r["confidence"]) for r in pair_rows]
+                        self.conn.execute(
+                            """
+                            UPDATE groups
+                            SET primary_match_type = ?, max_confidence = ?, min_confidence = ?
+                            WHERE group_id = ?
+                            """,
+                            (primary.value, max(confs), min(confs), affected_gid),
+                        )
+
+            # Safety sweep: clean up any group that now has fewer than 2 remaining members
+            self.conn.execute(
+                """
+                DELETE FROM groups
+                WHERE group_id IN (
+                    SELECT g.group_id FROM groups g
+                    LEFT JOIN group_members gm ON g.group_id = gm.group_id
+                    GROUP BY g.group_id
+                    HAVING COUNT(gm.image_id) < 2
+                )
+                """
             )
-            """
-        )
-        self.conn.commit()
 
     def commit(self) -> None:
         self.conn.commit()
@@ -314,61 +406,61 @@ class DedupDB:
         groups: list[DuplicateGroup],
     ) -> None:
         """Replace scan matches and group assignments while preserving existing review_flags."""
-        self.conn.execute("DELETE FROM matches")
-        self.conn.execute("DELETE FROM group_members")
-        self.conn.execute("DELETE FROM groups")
+        with self.conn:
+            self.conn.execute("DELETE FROM matches")
+            self.conn.execute("DELETE FROM group_members")
+            self.conn.execute("DELETE FROM groups")
 
-        self.conn.executemany(
-            """
-            INSERT OR REPLACE INTO matches(
-                id_a, id_b, match_type, confidence, verification_path, details_json
-            ) VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            [
-                (
-                    min(p.id_a, p.id_b),
-                    max(p.id_a, p.id_b),
-                    p.match_type.value,
-                    float(p.confidence),
-                    p.verification_path,
-                    json.dumps(p.details, sort_keys=True),
-                )
-                for p in pairs
-            ],
-        )
-
-        for grp in groups:
-            self.conn.execute(
+            self.conn.executemany(
                 """
-                INSERT INTO groups(group_id, primary_match_type, max_confidence, min_confidence)
-                VALUES (?, ?, ?, ?)
+                INSERT OR REPLACE INTO matches(
+                    id_a, id_b, match_type, confidence, verification_path, details_json
+                ) VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (
-                    grp.group_id,
-                    grp.primary_match_type.value,
-                    float(grp.max_confidence),
-                    float(grp.min_confidence),
-                ),
+                [
+                    (
+                        min(p.id_a, p.id_b),
+                        max(p.id_a, p.id_b),
+                        p.match_type.value,
+                        float(p.confidence),
+                        p.verification_path,
+                        json.dumps(p.details, sort_keys=True),
+                    )
+                    for p in pairs
+                ],
             )
-            for m in grp.members:
-                assert m.image.id is not None
+
+            for grp in groups:
                 self.conn.execute(
                     """
-                    INSERT INTO group_members(
-                        group_id, image_id, recommended_keep,
-                        best_match_type, best_confidence, verification_path
-                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO groups(group_id, primary_match_type, max_confidence, min_confidence)
+                    VALUES (?, ?, ?, ?)
                     """,
                     (
                         grp.group_id,
-                        m.image.id,
-                        int(m.recommended_keep),
-                        m.best_match_type.value if m.best_match_type else None,
-                        float(m.best_confidence),
-                        m.verification_path,
+                        grp.primary_match_type.value,
+                        float(grp.max_confidence),
+                        float(grp.min_confidence),
                     ),
                 )
-        self.conn.commit()
+                for m in grp.members:
+                    assert m.image.id is not None
+                    self.conn.execute(
+                        """
+                        INSERT INTO group_members(
+                            group_id, image_id, recommended_keep,
+                            best_match_type, best_confidence, verification_path
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            grp.group_id,
+                            m.image.id,
+                            int(m.recommended_keep),
+                            m.best_match_type.value if m.best_match_type else None,
+                            float(m.best_confidence),
+                            m.verification_path,
+                        ),
+                    )
 
     def get_groups(
         self,
@@ -489,57 +581,126 @@ class DedupDB:
             (group_id,),
         ).fetchall()
         now = time.time()
-        for r in rows:
-            img_id = int(r["image_id"])
-            if status == ReviewStatus.UNREVIEWED:
-                self.conn.execute("DELETE FROM review_flags WHERE image_id = ?", (img_id,))
-            else:
-                self.conn.execute(
-                    """
-                    INSERT INTO review_flags(image_id, status, updated_at, note)
-                    VALUES (?, ?, ?, '')
-                    ON CONFLICT(image_id) DO UPDATE SET
-                        status=excluded.status,
-                        updated_at=excluded.updated_at
-                    """,
-                    (img_id, status.value, now),
-                )
-        self.conn.commit()
+        with self.conn:
+            for r in rows:
+                img_id = int(r["image_id"])
+                if status == ReviewStatus.UNREVIEWED:
+                    self.conn.execute("DELETE FROM review_flags WHERE image_id = ?", (img_id,))
+                else:
+                    self.conn.execute(
+                        """
+                        INSERT INTO review_flags(image_id, status, updated_at, note)
+                        VALUES (?, ?, ?, '')
+                        ON CONFLICT(image_id) DO UPDATE SET
+                            status=excluded.status,
+                            updated_at=excluded.updated_at
+                        """,
+                        (img_id, status.value, now),
+                    )
         return len(rows)
 
-    def flag_exact_duplicates_in_group(self, group_id: int) -> tuple[int, int]:
-        """Flag non-kept exact copies in a group for deletion (never deletes directly).
+    def _apply_exact_flags_by_buckets(
+        self,
+        buckets: dict[tuple[int, str], list[tuple[int, str, str]]],
+    ) -> tuple[int, int]:
+        """Flag non-kept exact copies in `(group_id, content_hash)` buckets atomically.
 
-        Returns (kept_count, flagged_delete_count).
+        Respects existing KEEP and DISMISSED flags: never downgrades KEEP or DISMISSED to DELETE.
+        Returns `(kept_count, flagged_delete_count)`.
         """
-        groups = [g for g in self.get_groups() if g.group_id == group_id]
-        if not groups:
-            return 0, 0
-        grp = groups[0]
-        by_hash: dict[str, list[GroupMember]] = {}
-        for m in grp.members:
-            if m.image.content_hash:
-                by_hash.setdefault(m.image.content_hash, []).append(m)
-
+        now = time.time()
         kept = 0
         flagged = 0
-        for members in by_hash.values():
-            if len(members) < 2:
+        to_upsert: list[tuple[int, str, float, str]] = []
+
+        for entries in buckets.values():
+            if len(entries) < 2:
                 continue
-            # All copies are byte-identical; keep shortest path deterministically
-            ordered = sorted(
-                members,
-                key=lambda x: (len(x.image.path), x.image.path),
-            )
-            keeper = ordered[0]
-            assert keeper.image.id is not None
-            self.set_flag(keeper.image.id, ReviewStatus.KEEP, note="auto-exact-keeper")
-            kept += 1
-            for dup in ordered[1:]:
-                assert dup.image.id is not None
-                self.set_flag(dup.image.id, ReviewStatus.DELETE, note="auto-exact-duplicate")
-                flagged += 1
+            explicit_keeps = [e for e in entries if e[2] == ReviewStatus.KEEP.value]
+            eligible = [
+                e
+                for e in entries
+                if e[2] not in (ReviewStatus.KEEP.value, ReviewStatus.DISMISSED.value)
+            ]
+
+            if explicit_keeps:
+                # Preserve all user-chosen KEEP files; only flag remaining eligible copies DELETE
+                kept += len(explicit_keeps)
+                for img_id, _, _ in eligible:
+                    to_upsert.append((img_id, ReviewStatus.DELETE.value, now, "auto-exact-duplicate"))
+                    flagged += 1
+            else:
+                # No explicit KEEP: preserve DISMISSED files untouched and keep shortest eligible path
+                if len(eligible) < 2:
+                    continue
+                ordered = sorted(
+                    eligible,
+                    key=lambda e: (1 if e[2] == ReviewStatus.DELETE.value else 0, len(e[1]), e[1]),
+                )
+                keeper_id = ordered[0][0]
+                to_upsert.append((keeper_id, ReviewStatus.KEEP.value, now, "auto-exact-keeper"))
+                kept += 1
+                for img_id, _, _ in ordered[1:]:
+                    to_upsert.append((img_id, ReviewStatus.DELETE.value, now, "auto-exact-duplicate"))
+                    flagged += 1
+
+        if to_upsert:
+            with self.conn:
+                self.conn.executemany(
+                    """
+                    INSERT INTO review_flags(image_id, status, updated_at, note)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(image_id) DO UPDATE SET
+                        status=excluded.status,
+                        updated_at=excluded.updated_at,
+                        note=excluded.note
+                    """,
+                    to_upsert,
+                )
         return kept, flagged
+
+    def flag_exact_duplicates_in_group(self, group_id: int) -> tuple[int, int]:
+        """Flag non-kept exact copies in a single group for deletion (never deletes directly).
+
+        Respects existing KEEP and DISMISSED review flags.
+        Returns (kept_count, flagged_delete_count).
+        """
+        rows = self.conn.execute(
+            """
+            SELECT i.id, i.path, i.content_hash,
+                   COALESCE(rf.status, 'unreviewed') AS review_status
+            FROM group_members gm
+            JOIN images i ON i.id = gm.image_id
+            LEFT JOIN review_flags rf ON rf.image_id = gm.image_id
+            WHERE gm.group_id = ? AND i.content_hash IS NOT NULL AND i.content_hash != ''
+            """,
+            (group_id,),
+        ).fetchall()
+        buckets: dict[tuple[int, str], list[tuple[int, str, str]]] = {}
+        for r in rows:
+            buckets.setdefault((group_id, str(r["content_hash"])), []).append(
+                (int(r["id"]), str(r["path"]), str(r["review_status"]))
+            )
+        return self._apply_exact_flags_by_buckets(buckets)
+
+    def flag_all_exact_duplicates(self) -> tuple[int, int]:
+        """Flag non-kept exact copies across all groups in a single SQL pass and single transaction."""
+        rows = self.conn.execute(
+            """
+            SELECT gm.group_id, i.id, i.path, i.content_hash,
+                   COALESCE(rf.status, 'unreviewed') AS review_status
+            FROM group_members gm
+            JOIN images i ON i.id = gm.image_id
+            LEFT JOIN review_flags rf ON rf.image_id = gm.image_id
+            WHERE i.content_hash IS NOT NULL AND i.content_hash != ''
+            """
+        ).fetchall()
+        buckets: dict[tuple[int, str], list[tuple[int, str, str]]] = {}
+        for r in rows:
+            buckets.setdefault((int(r["group_id"]), str(r["content_hash"])), []).append(
+                (int(r["id"]), str(r["path"]), str(r["review_status"]))
+            )
+        return self._apply_exact_flags_by_buckets(buckets)
 
     def get_flagged_for_deletion(self) -> list[tuple[int, GroupMember]]:
         """Return list of (group_id, GroupMember) for all images flagged DELETE."""
@@ -576,28 +737,62 @@ class DedupDB:
         }
 
     def backup_to(self, dest_path: Path | str) -> Path:
-        """Write a self-contained SQLite snapshot of this database using SQLite online backup.
+        """Write an atomic, self-contained SQLite snapshot using SQLite online backup.
 
         The exported file can be passed directly back via `--db <dest_path>`.
         """
         dest = Path(dest_path).expanduser().resolve()
-        if dest == self.db_path:
-            self.conn.commit()
+        if dest.exists() and dest.is_dir():
+            raise IsADirectoryError(f"Export destination is a directory: {dest}")
+        if dest == self.db_path or (
+            dest.exists() and self.db_path.exists() and os.path.samefile(dest, self.db_path)
+        ):
+            if not self.read_only:
+                self.conn.commit()
             return dest
+
         dest.parent.mkdir(parents=True, exist_ok=True)
-        self.conn.commit()
-        if dest.exists():
-            dest.unlink()
-        for suffix in ("-wal", "-shm"):
-            sidecar = Path(f"{dest}{suffix}")
-            if sidecar.exists():
-                sidecar.unlink()
-        dst_conn = sqlite3.connect(str(dest))
+        if not self.read_only:
+            self.conn.commit()
+
+        fd, tmp_str = tempfile.mkstemp(
+            dir=str(dest.parent),
+            prefix=f".{dest.name}.",
+            suffix=".tmp",
+        )
+        os.close(fd)
+        tmp_path = Path(tmp_str)
+        dst_conn: sqlite3.Connection | None = None
         try:
+            dst_conn = sqlite3.connect(str(tmp_path))
             self.conn.backup(dst_conn)
+            dst_conn.execute("PRAGMA journal_mode = DELETE")
             dst_conn.commit()
-        finally:
             dst_conn.close()
+            dst_conn = None
+            os.replace(tmp_path, dest)
+            for suffix in ("-wal", "-shm"):
+                for base in (dest, tmp_path):
+                    sidecar = Path(f"{base}{suffix}")
+                    if sidecar.exists() or sidecar.is_symlink():
+                        try:
+                            sidecar.unlink()
+                        except OSError:
+                            pass
+        except BaseException:
+            if dst_conn is not None:
+                try:
+                    dst_conn.close()
+                except Exception:
+                    pass
+            for suffix in ("", "-wal", "-shm"):
+                p = Path(f"{tmp_path}{suffix}")
+                if p.exists() or p.is_symlink():
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
+            raise
         return dest
 
     def export_dict(self) -> dict[str, Any]:

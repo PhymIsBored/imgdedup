@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -211,6 +212,76 @@ def has_gpu_accelerator() -> bool:
     return dl_device_info()[0] != "cpu"
 
 
+_DL_DEVICE_RE = re.compile(r"^(?:auto|cpu|mps|(?:cuda|xpu)(?::[0-9]+)?)$")
+
+
+def validate_dl_device(device: str | None) -> str:
+    """Validate and normalize `--dl-device` ('auto', 'cpu', 'cuda[:N]', 'xpu[:N]', 'mps')."""
+    norm = (device or "auto").strip().lower()
+    if not norm:
+        return "auto"
+    if not _DL_DEVICE_RE.match(norm):
+        raise ValueError(
+            f"Unsupported --dl-device {device!r}. Expected one of: auto, cpu, cuda, cuda:<idx>, mps, xpu."
+        )
+    return norm
+
+
+def check_dl_device_available(device: str) -> tuple[bool, str]:
+    """Verify an explicit PyTorch device string is supported in this environment."""
+    norm = validate_dl_device(device)
+    if norm in ("auto", "cpu"):
+        return True, ""
+    if not has_torch_timm():
+        return False, "PyTorch/timm is not installed in this environment."
+    import torch  # type: ignore[import-not-found]
+
+    if norm == "cuda" or norm.startswith("cuda:"):
+        if not torch.cuda.is_available():
+            return (
+                False,
+                "CUDA device requested, but PyTorch has no CUDA GPU available. "
+                "Run inside `nix develop .#dl-cuda` with NVIDIA drivers active.",
+            )
+        if ":" in norm:
+            idx = int(norm.split(":", 1)[1])
+            if idx >= torch.cuda.device_count():
+                return (
+                    False,
+                    f"CUDA device {norm!r} out of range (available count: {torch.cuda.device_count()}).",
+                )
+        return True, ""
+
+    if norm == "xpu" or norm.startswith("xpu:"):
+        xpu = getattr(torch, "xpu", None)
+        if xpu is None or not xpu.is_available():
+            return False, "Intel XPU device requested, but PyTorch has no XPU backend available."
+        if ":" in norm:
+            idx = int(norm.split(":", 1)[1])
+            if idx >= xpu.device_count():
+                return False, f"XPU device {norm!r} out of range."
+        return True, ""
+
+    if norm == "mps":
+        mps = getattr(torch.backends, "mps", None)
+        if mps is None or not mps.is_available():
+            return False, "Apple MPS device requested, but PyTorch has no MPS backend available."
+        return True, ""
+
+    return False, f"Unsupported device: {norm!r}"
+
+
+def _onnx_backend_id(onnx_model: Path) -> str:
+    """Build a collision-resistant cache key for a local ONNX model file."""
+    resolved = onnx_model.expanduser().resolve()
+    try:
+        st = resolved.stat()
+        fp = f"{st.st_size:x}_{st.st_mtime_ns:x}"
+    except OSError:
+        fp = "unknown"
+    return f"onnx:{resolved.name}:{fp}"
+
+
 def dl_backend_status(
     onnx_model: Path | None = None,
     *,
@@ -218,7 +289,7 @@ def dl_backend_status(
 ) -> tuple[bool, str]:
     """Check if any DL backend can be initialized. Returns (available, backend_label)."""
     if onnx_model is not None:
-        if has_onnxruntime() and onnx_model.exists():
+        if has_onnxruntime() and onnx_model.is_file():
             return True, f"onnx:{onnx_model.name}"
         return False, "onnx_unavailable"
     if has_torch_timm():
@@ -237,6 +308,34 @@ def _preprocess_rgb(rgb: np.ndarray, size: int) -> np.ndarray:
 class DLFeatureBundle:
     global_emb: np.ndarray  # (D,) L2-normalized float32
     patch_embs: np.ndarray | None = None  # (P, D) L2-normalized float32 if available
+
+
+def _is_oom_error(exc: BaseException) -> bool:
+    """Return True if an exception represents a GPU/CUDA out-of-memory failure."""
+    msg = str(exc).lower()
+    if "out of memory" in msg or "cudaerrormemoryallocation" in msg:
+        return True
+    return exc.__class__.__name__ == "OutOfMemoryError"
+
+
+def _clear_cuda_cache() -> None:
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _safe_l2_normalize(vec: np.ndarray) -> np.ndarray:
+    arr = np.asarray(vec, dtype=np.float32).reshape(-1)
+    if not np.isfinite(arr).all():
+        arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+    norm = float(np.linalg.norm(arr))
+    if norm > 1e-8 and np.isfinite(norm):
+        return arr / norm
+    return arr
 
 
 class DLEmbedder:
@@ -261,10 +360,14 @@ class DLEmbedder:
         self._ort_session: Any = None
         self._ort_input_name: str = ""
         self._initialized: bool = False
+        self._load_error: str | None = None
+        self._max_batch_size: int | None = None
         self._bundle_cache: dict[tuple[str, bool], DLFeatureBundle] = {}
 
     @property
     def display_backend(self) -> str:
+        if not self.backend_id:
+            return ""
         if self.device_name:
             return f"{self.backend_id} ({self.device_name})"
         return self.backend_id
@@ -276,16 +379,39 @@ class DLEmbedder:
     def _ensure_loaded(self) -> None:
         if self._initialized:
             return
+        if self._load_error is not None:
+            raise RuntimeError(self._load_error)
+
+        try:
+            self._load_backend()
+        except Exception as exc:
+            self._load_error = str(exc)
+            raise
+
+    def _load_backend(self) -> None:
+        req_dev = validate_dl_device(self.device)
 
         if self.onnx_model is not None:
             import onnxruntime as ort  # type: ignore[import-not-found]
 
+            if not self.onnx_model.is_file():
+                raise FileNotFoundError(f"ONNX model file not found: {self.onnx_model}")
+
             providers = ort.get_available_providers()
-            preferred = [
-                p
-                for p in ("CUDAExecutionProvider", "ROCMExecutionProvider", "CPUExecutionProvider")
-                if p in providers
-            ] or providers
+            if req_dev == "cpu":
+                preferred = (
+                    ["CPUExecutionProvider"] if "CPUExecutionProvider" in providers else providers
+                )
+            else:
+                preferred = [
+                    p
+                    for p in (
+                        "CUDAExecutionProvider",
+                        "ROCMExecutionProvider",
+                        "CPUExecutionProvider",
+                    )
+                    if p in providers
+                ] or providers
             self._ort_session = ort.InferenceSession(str(self.onnx_model), providers=preferred)
             inp = self._ort_session.get_inputs()[0]
             self._ort_input_name = inp.name
@@ -294,25 +420,21 @@ class DLEmbedder:
                 self._input_size = int(shape[2])
             else:
                 self._input_size = 224
-            self.backend_id = f"onnx:{self.onnx_model.name}"
+            self.backend_id = _onnx_backend_id(self.onnx_model)
             self._initialized = True
             return
 
         import timm  # type: ignore[import-not-found]
         import torch  # type: ignore[import-not-found]
 
-        req_dev = (self.device or "auto").strip().lower()
         if req_dev == "auto":
             dev_str, dev_name = dl_device_info()
         else:
+            ok, err_msg = check_dl_device_available(req_dev)
+            if not ok:
+                raise RuntimeError(err_msg)
             dev_str = req_dev
             dev_name = None
-
-        if dev_str.startswith("cuda") and not torch.cuda.is_available():
-            raise RuntimeError(
-                "CUDA device requested, but PyTorch has no CUDA GPU available. "
-                "Run inside `nix develop .#dl-cuda` with NVIDIA drivers active."
-            )
 
         self._torch_device = torch.device(dev_str)
         if self._torch_device.type == "cuda":
@@ -331,42 +453,62 @@ class DLEmbedder:
                     dev_name = str(torch.cuda.get_device_name(self._torch_device))
                 except Exception:
                     dev_name = "CUDA GPU"
+        elif self._torch_device.type == "xpu" and dev_name is None:
+            try:
+                dev_name = str(torch.xpu.get_device_name(self._torch_device))
+            except Exception:
+                dev_name = "Intel XPU"
+        elif self._torch_device.type == "mps" and dev_name is None:
+            dev_name = "Apple MPS"
         self.device_name = dev_name
 
-        # DINOv2 ViT models accept dynamic_img_size=True so 224x224 (16x16 patches) runs cleanly
-        kwargs: dict[str, Any] = {"pretrained": True, "num_classes": 0}
+        # DINOv2 ViT models accept dynamic_img_size=True so 224x224 (16x16 patches) runs cleanly;
+        # some ViT hybrids (mobilevit/levit/maxvit/fastvit) reject dynamic_img_size -> retry without it.
+        base_kwargs: dict[str, Any] = {"pretrained": True, "num_classes": 0}
+        used_dynamic = False
         if "dinov2" in self.model_name.lower() or "vit" in self.model_name.lower():
-            kwargs["dynamic_img_size"] = True
+            try:
+                model = timm.create_model(self.model_name, dynamic_img_size=True, **base_kwargs)
+                used_dynamic = True
+            except TypeError:
+                model = timm.create_model(self.model_name, **base_kwargs)
+        else:
+            model = timm.create_model(self.model_name, **base_kwargs)
 
-        model = timm.create_model(self.model_name, **kwargs)
         model.eval()
         model.to(self._torch_device)
         self._torch_model = model
-        # 224 is divisible by patch size 14 (16x16 patches) and patch size 16 (14x14 patches)
-        self._input_size = 224
+
+        # 224 is divisible by patch size 14 (16x16) and 16 (14x14) for dynamic ViTs;
+        # fixed-size backbones honor their pretrained input resolution from default_cfg.
+        input_size = 224
+        if not used_dynamic:
+            cfg = getattr(model, "pretrained_cfg", None) or getattr(model, "default_cfg", None) or {}
+            cfg_size = cfg.get("input_size") if isinstance(cfg, dict) else None
+            if (
+                isinstance(cfg_size, (tuple, list))
+                and len(cfg_size) >= 3
+                and isinstance(cfg_size[-1], int)
+                and cfg_size[-1] > 0
+            ):
+                input_size = int(cfg_size[-1])
+        self._input_size = input_size
         self.backend_id = f"timm:{self.model_name}@{dev_str}"
         self._initialized = True
 
-    def embed_rgb_batch(
+    def _embed_rgb_batch_once(
         self,
         rgbs: list[np.ndarray],
         *,
         with_patches: bool = False,
     ) -> list[DLFeatureBundle]:
-        """Compute L2-normalized embeddings for a batch of RGB images (accelerated on GPU)."""
-        if not rgbs:
-            return []
-        self._ensure_loaded()
-
+        """Run a single forward pass for `rgbs` on the initialized backend."""
         if self._ort_session is not None:
             results: list[DLFeatureBundle] = []
             for rgb in rgbs:
                 x_np = _preprocess_rgb(rgb, self._input_size)
                 outputs = self._ort_session.run(None, {self._ort_input_name: x_np})
-                vec = np.asarray(outputs[0], dtype=np.float32).reshape(-1)
-                norm = float(np.linalg.norm(vec))
-                if norm > 1e-8:
-                    vec = vec / norm
+                vec = _safe_l2_normalize(np.asarray(outputs[0], dtype=np.float32))
                 results.append(DLFeatureBundle(global_emb=vec, patch_embs=None))
             return results
 
@@ -387,13 +529,19 @@ class DLEmbedder:
                 # ViT output: (B, num_prefix + num_patches, D)
                 n_prefix = int(getattr(self._torch_model, "num_prefix_tokens", 1))
                 feats_np = feats.detach().float().cpu().numpy()
+                if not np.isfinite(feats_np).all():
+                    feats_np = np.nan_to_num(feats_np, nan=0.0, posinf=0.0, neginf=0.0)
                 out: list[DLFeatureBundle] = []
                 for i in range(feats_np.shape[0]):
-                    cls_vec = feats_np[i, 0]
-                    patch_mat = feats_np[i, n_prefix:]
-                    mean_patch = patch_mat.mean(axis=0) if patch_mat.shape[0] > 0 else cls_vec
-                    glob = cls_vec + mean_patch
-                    glob = glob / max(float(np.linalg.norm(glob)), 1e-8)
+                    if n_prefix > 0:
+                        cls_vec = feats_np[i, 0]
+                        patch_mat = feats_np[i, n_prefix:]
+                        mean_patch = patch_mat.mean(axis=0) if patch_mat.shape[0] > 0 else cls_vec
+                        glob = _safe_l2_normalize(cls_vec + mean_patch)
+                    else:
+                        # Prefix-free ViT (e.g. SigLIP / global-average-pool ViT): do not double-count patch 0
+                        patch_mat = feats_np[i]
+                        glob = _safe_l2_normalize(patch_mat.mean(axis=0))
 
                     if with_patches and patch_mat.shape[0] > 0:
                         p_norms = np.linalg.norm(patch_mat, axis=1, keepdims=True)
@@ -408,10 +556,46 @@ class DLEmbedder:
             pooled_np = pooled.detach().float().cpu().numpy().reshape(len(rgbs), -1)
             out = []
             for i in range(pooled_np.shape[0]):
-                vec = pooled_np[i]
-                vec = vec / max(float(np.linalg.norm(vec)), 1e-8)
+                vec = _safe_l2_normalize(pooled_np[i])
                 out.append(DLFeatureBundle(global_emb=vec, patch_embs=None))
             return out
+
+    def embed_rgb_batch(
+        self,
+        rgbs: list[np.ndarray],
+        *,
+        with_patches: bool = False,
+    ) -> list[DLFeatureBundle]:
+        """Compute L2-normalized embeddings for a batch of RGB images with CUDA OOM backoff."""
+        if not rgbs:
+            return []
+        self._ensure_loaded()
+
+        chunk_size = len(rgbs)
+        if self._max_batch_size is not None:
+            chunk_size = min(chunk_size, self._max_batch_size)
+
+        results: list[DLFeatureBundle] = []
+        idx = 0
+        while idx < len(rgbs):
+            sub = rgbs[idx : idx + chunk_size]
+            try:
+                results.extend(self._embed_rgb_batch_once(sub, with_patches=with_patches))
+                idx += len(sub)
+            except Exception as exc:
+                if _is_oom_error(exc) and len(sub) > 1:
+                    _clear_cuda_cache()
+                    chunk_size = max(1, len(sub) // 2)
+                    self._max_batch_size = (
+                        chunk_size
+                        if self._max_batch_size is None
+                        else min(self._max_batch_size, chunk_size)
+                    )
+                    continue
+                if _is_oom_error(exc):
+                    _clear_cuda_cache()
+                raise
+        return results
 
     def embed_rgb(self, rgb: np.ndarray, *, with_patches: bool = False) -> DLFeatureBundle:
         """Compute L2-normalized global embedding (and optional spatial patch tokens)."""
@@ -444,6 +628,8 @@ class DLEmbedder:
         """Decode and embed multiple image paths in GPU/CPU batches."""
         self._ensure_loaded()
         eff_batch = batch_size if batch_size is not None else (16 if self.is_gpu else 4)
+        if self._max_batch_size is not None:
+            eff_batch = min(eff_batch, self._max_batch_size)
         results: dict[str, DLFeatureBundle] = {}
         pending_paths: list[str] = []
         pending_rgbs: list[np.ndarray] = []
@@ -473,7 +659,12 @@ class DLEmbedder:
                 continue
             pending_paths.append(p_str)
             pending_rgbs.append(rgb)
-            if len(pending_rgbs) >= eff_batch:
+            cur_limit = (
+                min(eff_batch, self._max_batch_size)
+                if self._max_batch_size is not None
+                else eff_batch
+            )
+            if len(pending_rgbs) >= max(1, cur_limit):
                 _flush()
 
         _flush()
@@ -501,6 +692,15 @@ class DLEmbedder:
             )
 
         global_cos = float(np.dot(fa.global_emb, fb.global_emb))
+        if not np.isfinite(global_cos):
+            return VerificationResult(
+                id_a=rec_a.id,
+                id_b=rec_b.id,
+                is_match=False,
+                ambiguous=False,
+                verification_path="dl_error",
+                details={**cpu_result.details, "dl_error": "non-finite embedding cosine"},
+            )
         patch_p70 = None
         patch_match_frac = None
         cross_patch_p70 = None

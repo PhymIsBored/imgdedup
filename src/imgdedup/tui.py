@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from rich.markup import escape as rich_escape
 from rich.text import Text
 from textual import events, on, work
 from textual.app import App, ComposeResult
@@ -14,9 +15,10 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.events import Resize
 from textual.widgets import DataTable, Footer, Header, Static
+from textual.worker import get_current_worker
 
 from imgdedup.db import DedupDB
-from imgdedup.io_utils import format_bytes
+from imgdedup.io_utils import format_bytes, is_supported_image, sanitize_for_terminal
 from imgdedup.models import DuplicateGroup, GroupMember, MatchType, ReviewStatus
 from imgdedup.preview import (
     DEFAULT_DIFF_MAX_DIM,
@@ -55,6 +57,11 @@ _STATUS_BADGES = {
     ReviewStatus.DELETE: ("[DEL ]", "bold red"),
     ReviewStatus.DISMISSED: ("[SKIP]", "dim cyan"),
 }
+
+
+def _safe_notify(val: Any) -> str:
+    """Sanitize terminal escapes and escape Rich markup before passing to `App.notify`."""
+    return rich_escape(sanitize_for_terminal(str(val)))
 
 
 class ReviewApp(App[None]):
@@ -183,6 +190,7 @@ class ReviewApp(App[None]):
         self._displayed_right_key: tuple[Any, ...] | None = None
         self._last_rendered_key: tuple[Any, ...] | None = None
         self._render_gen: int = 0
+        self._viewer_procs: list[subprocess.Popen[Any]] = []
 
     @property
     def _use_async_preview(self) -> bool:
@@ -232,6 +240,7 @@ class ReviewApp(App[None]):
 
     def on_unmount(self) -> None:
         self._render_gen += 1
+        self._reap_viewer_procs()
         self._clear_graphics_images()
         self.db.close()
 
@@ -292,7 +301,7 @@ class ReviewApp(App[None]):
         return Text(badge_str, style=badge_style)
 
     def _member_file_cell(self, m: GroupMember) -> Text:
-        fname = Path(m.image.path).name
+        fname = sanitize_for_terminal(Path(m.image.path).name)
         if self._pinned_left_id is not None and m.image.id == self._pinned_left_id:
             return Text(f"[PIN] {fname}", style="bold cyan")
         return Text(fname)
@@ -413,7 +422,7 @@ class ReviewApp(App[None]):
                     size = format_bytes(m.image.file_size)
                     mt = m.best_match_type.value if m.best_match_type else "-"
                     match_cell = Text(
-                        f"{mt} ({m.verification_path})",
+                        f"{mt} ({sanitize_for_terminal(m.verification_path)})",
                         style=_TYPE_COLORS.get(m.best_match_type or grp.primary_match_type, "white"),
                     )
                     mtable.add_row(
@@ -422,7 +431,7 @@ class ReviewApp(App[None]):
                         self._member_file_cell(m),
                         res,
                         size,
-                        m.image.img_format,
+                        Text(sanitize_for_terminal(m.image.img_format)),
                         match_cell,
                         f"{m.best_confidence:.2f}",
                         key=str(m.image.id),
@@ -522,14 +531,15 @@ class ReviewApp(App[None]):
         is_pinned: bool,
         align_note: str = "",
     ) -> str:
-        left_name = Path(ref.image.path).name
-        right_name = Path(sel.image.path).name
+        left_name = sanitize_for_terminal(Path(ref.image.path).name)
+        right_name = sanitize_for_terminal(Path(sel.image.path).name)
+        safe_note = sanitize_for_terminal(align_note)
         pin_tag = " [PINNED]" if is_pinned else ""
         if mode == "diff":
             return (
                 f"[DIFF · {proto_tag}] Left: #{ref_num}{pin_tag} {left_name}  |  "
                 f"Right: Diff vs #{sel_num} {right_name} "
-                f"(red=edited pixels, blue=caption/crop) [{align_note}]"
+                f"(red=edited pixels, blue=caption/crop) [{safe_note}]"
             )
         if ref.image.id == sel.image.id:
             return f"[SINGLE · {proto_tag}] #{ref_num}{pin_tag} {left_name}"
@@ -734,14 +744,14 @@ class ReviewApp(App[None]):
 
         header = self.query_one("#preview-header", Static)
         body = self.query_one("#preview-body", Static)
-        left_name = Path(ref.image.path).name
-        right_name = Path(sel.image.path).name
+        left_name = sanitize_for_terminal(Path(ref.image.path).name)
+        right_name = sanitize_for_terminal(Path(sel.image.path).name)
 
         if error is not None or payload is None:
             self._last_rendered_key = None
             self._show_text_preview()
             header.update(f"Preview unavailable: {left_name} vs {right_name}")
-            body.update(f"Error rendering preview: {error}")
+            body.update(f"Error rendering preview: {sanitize_for_terminal(str(error))}")
             return
 
         try:
@@ -758,7 +768,7 @@ class ReviewApp(App[None]):
                     if self.protocol == ImageProtocol.KITTY:
                         self.protocol = ImageProtocol.SIXEL
                         self.notify(
-                            f"Kitty rendering failed ({exc}); falling back to Sixel.",
+                            f"Kitty rendering failed ({_safe_notify(exc)}); falling back to Sixel.",
                             severity="warning",
                         )
                         try:
@@ -778,14 +788,14 @@ class ReviewApp(App[None]):
                         except Exception as exc2:
                             self.protocol = ImageProtocol.HALFBLOCK
                             self.notify(
-                                f"Sixel rendering failed ({exc2}); falling back to Half-block.",
+                                f"Sixel rendering failed ({_safe_notify(exc2)}); falling back to Half-block.",
                                 severity="warning",
                             )
                             self._update_status_bar()
                     else:
                         self.protocol = ImageProtocol.HALFBLOCK
                         self.notify(
-                            f"Sixel rendering failed ({exc}); falling back to Half-block.",
+                            f"Sixel rendering failed ({_safe_notify(exc)}); falling back to Half-block.",
                             severity="warning",
                         )
                         self._update_status_bar()
@@ -816,7 +826,7 @@ class ReviewApp(App[None]):
             self._last_rendered_key = None
             self._show_text_preview()
             header.update(f"Preview unavailable: {left_name} vs {right_name}")
-            body.update(f"Error rendering preview: {exc}")
+            body.update(f"Error rendering preview: {sanitize_for_terminal(str(exc))}")
 
     @work(thread=True, exclusive=True, group="preview")
     def _load_preview_worker(
@@ -833,6 +843,9 @@ class ReviewApp(App[None]):
         avail_cols: int,
         avail_rows: int,
     ) -> None:
+        worker = get_current_worker()
+        if worker.is_cancelled or gen != self._render_gen or not self.is_running:
+            return
         payload: dict[str, Any] | None = None
         err: Exception | None = None
         try:
@@ -842,21 +855,28 @@ class ReviewApp(App[None]):
         except Exception as exc:
             err = exc
 
-        self.call_from_thread(
-            self._apply_preview_result,
-            gen,
-            render_key,
-            payload,
-            err,
-            ref,
-            ref_num,
-            sel,
-            sel_num,
-            is_pinned,
-            mode,
-            avail_cols,
-            avail_rows,
-        )
+        if worker.is_cancelled or gen != self._render_gen or not self.is_running:
+            return
+
+        try:
+            self.call_from_thread(
+                self._apply_preview_result,
+                gen,
+                render_key,
+                payload,
+                err,
+                ref,
+                ref_num,
+                sel,
+                sel_num,
+                is_pinned,
+                mode,
+                avail_cols,
+                avail_rows,
+            )
+        except RuntimeError:
+            # App exited between is_running check and call_from_thread dispatch
+            return
 
     def _schedule_group_prefetch(self) -> None:
         if not self._use_async_preview:
@@ -878,7 +898,10 @@ class ReviewApp(App[None]):
 
     @work(thread=True, exclusive=True, group="prefetch")
     def _prefetch_worker(self, paths: list[str], max_dim: int) -> None:
+        worker = get_current_worker()
         for p in paths:
+            if worker.is_cancelled or not self.is_running:
+                return
             if not is_preview_cached(p, max_dim=max_dim):
                 try:
                     load_cached_rgb(p, max_dim=max_dim)
@@ -918,17 +941,21 @@ class ReviewApp(App[None]):
         for idx, m in enumerate(grp.members, start=1):
             pin_tag = " [PIN]" if (self._pinned_left_id == m.image.id) else ""
             bar_tag = " [caption-bar]" if m.image.has_caption_bar else ""
+            safe_path = sanitize_for_terminal(m.image.path)
+            safe_fmt = sanitize_for_terminal(m.image.img_format)
             lines.append(
-                f"#{idx}{pin_tag} [{m.status.value.upper()}] {m.image.path}\n"
-                f"    {m.image.width}x{m.image.height} {m.image.img_format} "
+                f"#{idx}{pin_tag} [{m.status.value.upper()}] {safe_path}\n"
+                f"    {m.image.width}x{m.image.height} {safe_fmt} "
                 f"{format_bytes(m.image.file_size)} | profile={m.image.profile.value}{bar_tag}"
             )
         lines.append("\nPairwise evidence:")
         for p in grp.pairs:
+            safe_vp = sanitize_for_terminal(p.verification_path)
+            safe_det = sanitize_for_terminal(json.dumps(p.details, sort_keys=True))
             lines.append(
                 f"  ({p.id_a} <-> {p.id_b}) {p.match_type.value} "
-                f"conf={p.confidence:.3f} via {p.verification_path}\n"
-                f"    {json.dumps(p.details, sort_keys=True)}"
+                f"conf={p.confidence:.3f} via {safe_vp}\n"
+                f"    {safe_det}"
             )
         body.update("\n".join(lines))
 
@@ -953,8 +980,22 @@ class ReviewApp(App[None]):
 
         ref, ref_num, sel, sel_num, is_pinned = self._reference_and_selected(grp)
         pane = self.query_one("#preview-pane", Vertical)
-        avail_cols = max(40, pane.size.width - 4)
-        avail_rows = max(10, pane.size.height - 5)
+        if pane.size.width > 0:
+            avail_cols = (
+                max(8, pane.size.width - 4)
+                if pane.size.width > 12
+                else max(4, pane.size.width - 2)
+            )
+        else:
+            avail_cols = 40
+        if pane.size.height > 0:
+            avail_rows = (
+                max(4, pane.size.height - 5)
+                if pane.size.height > 9
+                else max(3, pane.size.height - 2)
+            )
+        else:
+            avail_rows = 10
 
         if self.protocol == ImageProtocol.HALFBLOCK:
             render_key: tuple[Any, ...] = (
@@ -1002,8 +1043,8 @@ class ReviewApp(App[None]):
             return
 
         # Cache miss in interactive mode: keep UI responsive and decode in background worker
-        left_name = Path(ref.image.path).name
-        right_name = Path(sel.image.path).name
+        left_name = sanitize_for_terminal(Path(ref.image.path).name)
+        right_name = sanitize_for_terminal(Path(sel.image.path).name)
         header.update(
             f"[LOADING · {self.protocol.value.upper()}] #{ref_num} {left_name}  |  "
             f"#{sel_num} {right_name}..."
@@ -1064,7 +1105,7 @@ class ReviewApp(App[None]):
         if char is not None and char.isdigit() and char.isascii():
             if not self._jump_buffer and char == "0":
                 return
-            if len(self._jump_buffer) < 4:
+            if len(self._jump_buffer) < 6:
                 self._jump_buffer += char
                 self._update_jump_bars()
             event.stop()
@@ -1179,7 +1220,7 @@ class ReviewApp(App[None]):
         member = self._current_member()
         if grp is None or member is None or member.image.id is None:
             return
-        fname = Path(member.image.path).name
+        fname = _safe_notify(Path(member.image.path).name)
         if self._pinned_left_id == member.image.id:
             self._pinned_left_id = None
             self.notify("Unpinned left comparison image (defaulting to #1).")
@@ -1287,7 +1328,7 @@ class ReviewApp(App[None]):
             else:
                 self.db.set_flag(m.image.id, ReviewStatus.DELETE)
                 flagged_others += 1
-        fname = Path(current.image.path).name
+        fname = _safe_notify(Path(current.image.path).name)
         self.notify(
             f"Group #{grp.group_id}: kept #{self.current_member_idx + 1} ({fname}), "
             f"flagged {flagged_others} other(s) for DELETE."
@@ -1313,16 +1354,55 @@ class ReviewApp(App[None]):
         self.notify(f"Group #{grp.group_id} dismissed (no files will be deleted).")
         self._refresh_after_flag()
 
+    def _reap_viewer_procs(self) -> None:
+        alive: list[subprocess.Popen[Any]] = []
+        for proc in self._viewer_procs:
+            poll = getattr(proc, "poll", None)
+            if callable(poll) and poll() is None:
+                alive.append(proc)
+        self._viewer_procs = alive
+
     def _spawn_viewer(self, paths: list[str]) -> None:
+        self._reap_viewer_procs()
         for path in paths:
+            raw_p = Path(path)
+            if raw_p.is_symlink():
+                self.notify(
+                    f"Refusing to open symlink in viewer: {_safe_notify(raw_p.name)}",
+                    severity="warning",
+                )
+                continue
             try:
-                subprocess.Popen(
-                    ["xdg-open", path],
+                resolved = raw_p.resolve(strict=True)
+            except OSError:
+                self.notify(
+                    f"File not found on disk: {_safe_notify(raw_p.name)}",
+                    severity="warning",
+                )
+                continue
+            resolved_str = str(resolved)
+            if (
+                not resolved.is_absolute()
+                or resolved_str.startswith("-")
+                or not resolved.is_file()
+                or not is_supported_image(resolved)
+            ):
+                self.notify(
+                    f"Refusing to open non-image path: {_safe_notify(raw_p.name)}",
+                    severity="warning",
+                )
+                continue
+            try:
+                proc = subprocess.Popen(
+                    ["xdg-open", resolved_str],
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    start_new_session=True,
                 )
+                self._viewer_procs.append(proc)
             except OSError as exc:
-                self.notify(f"Could not open viewer: {exc}", severity="error")
+                self.notify(f"Could not open viewer: {_safe_notify(exc)}", severity="error")
                 break
 
     def action_open_external_pair(self) -> None:

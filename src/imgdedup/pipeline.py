@@ -18,7 +18,12 @@ from imgdedup.candidates import (
 )
 from imgdedup.db import DedupDB
 from imgdedup.features import extract_features
-from imgdedup.io_utils import compute_content_hash, discover_images, load_image_rgb
+from imgdedup.io_utils import (
+    active_hash_prefix,
+    compute_content_hash,
+    discover_images,
+    load_image_rgb,
+)
 from imgdedup.models import (
     CandidatePair,
     DLMode,
@@ -220,13 +225,33 @@ def run_scan(
             progress(stage, current, total)
 
     # ------------------------------------------------------------------
-    # 0. Discover files and check fingerprint cache
+    # 0. Validate scan roots, discover files, and check fingerprint cache
     # ------------------------------------------------------------------
-    paths = discover_images(roots, recursive=recursive, include_hidden=include_hidden)
+    for raw_root in roots:
+        expanded = raw_root.expanduser()
+        if not expanded.exists():
+            raise FileNotFoundError(f"Scan root does not exist: {raw_root}")
+        if expanded.is_symlink() and not expanded.is_dir():
+            raise ValueError(f"Refusing symlinked file root: {raw_root}")
+        if expanded.is_dir():
+            # Verify root directory is readable before touching DB state
+            os.listdir(expanded)
+        else:
+            with expanded.open("rb"):
+                pass
+
+    walk_errors: list[str] = []
+    paths = discover_images(
+        roots,
+        recursive=recursive,
+        include_hidden=include_hidden,
+        errors=walk_errors,
+    )
     stats.total_files = len(paths)
     active_path_strs = {str(p) for p in paths}
 
-    if prune_missing:
+    # Never prune DB records if directory traversal encountered permission/IO errors
+    if prune_missing and not walk_errors:
         db.prune_missing_paths(active_path_strs)
 
     existing_by_path = db.get_all_images_by_path()
@@ -285,12 +310,13 @@ def run_scan(
     for rec in active_records:
         by_size.setdefault(rec.file_size, []).append(rec)
 
+    active_prefix = active_hash_prefix()
     need_hash = [
         rec
         for group in by_size.values()
         if len(group) >= 2
         for rec in group
-        if not rec.content_hash
+        if not rec.content_hash or not rec.content_hash.startswith(active_prefix)
     ]
     _report("Hashing exact candidates", 0, len(need_hash))
     if need_hash:
@@ -375,8 +401,15 @@ def run_scan(
             stats.dl_backend_used = "unavailable (install dl extra / nix develop .#dl)"
 
     if embedder is not None and (dl_mode == DLMode.ALWAYS or dl_recall) and len(canonical_records) >= 2:
-        # Ensure embedder is loaded so backend_id is resolved for cache key
-        embedder._ensure_loaded()
+        # Ensure embedder is loaded so backend_id is resolved for cache key;
+        # degrade gracefully to CPU if model weights cannot be loaded (e.g. offline).
+        try:
+            embedder._ensure_loaded()
+        except Exception as exc:
+            stats.dl_backend_used = f"fallback_cpu ({exc})"
+            embedder = None
+
+    if embedder is not None and (dl_mode == DLMode.ALWAYS or dl_recall) and len(canonical_records) >= 2:
         model_key = embedder.backend_id
         stats.dl_backend_used = embedder.display_backend
 
@@ -387,25 +420,43 @@ def run_scan(
         _report("Computing DL embeddings", 0, len(missing_recs))
         batch_size = 16 if embedder.is_gpu else 4
         done = 0
+        uncommitted = 0
         for start in range(0, len(missing_recs), batch_size):
             chunk = missing_recs[start : start + batch_size]
-            bundles = embedder.embed_paths_batch(
-                [r.path for r in chunk],
-                with_patches=False,
-                batch_size=batch_size,
-            )
+            try:
+                bundles = embedder.embed_paths_batch(
+                    [r.path for r in chunk],
+                    with_patches=False,
+                    batch_size=batch_size,
+                )
+            except Exception as exc:
+                stats.dl_backend_used = f"fallback_cpu ({exc})"
+                embedder = None
+                break
             for rec in chunk:
                 assert rec.id is not None
                 bundle = bundles.get(rec.path)
-                if bundle is not None:
+                if bundle is not None and np.isfinite(bundle.global_emb).all():
                     cached_embs[rec.id] = bundle.global_emb
                     db.upsert_dl_embedding(rec.id, model_key, bundle.global_emb)
+                    uncommitted += 1
+            if uncommitted >= 64:
+                db.commit()
+                uncommitted = 0
             done += len(chunk)
             _report("Computing DL embeddings", done, len(missing_recs))
-        if missing_recs:
+        if uncommitted > 0:
             db.commit()
 
         emb_ids = [i for i in canon_ids if i in cached_embs]
+        if len(emb_ids) >= 2:
+            # Guard against mismatched embedding dimensions in cache before stacking
+            dim_counts: dict[int, int] = {}
+            for i in emb_ids:
+                d = int(cached_embs[i].size)
+                dim_counts[d] = dim_counts.get(d, 0) + 1
+            target_dim = max(dim_counts, key=lambda d: dim_counts[d])
+            emb_ids = [i for i in emb_ids if int(cached_embs[i].size) == target_dim]
         if len(emb_ids) >= 2:
             emb_mat = np.stack([cached_embs[i] for i in emb_ids], axis=0)
             th = CandidateThresholds.for_profile(scan_profile)
@@ -476,6 +527,9 @@ def run_scan(
                 continue
             stats.dl_escalated_pairs += 1
             dl_res = embedder.verify_pair(rec_a, rec_b, cpu_res)
+            if embedder._load_error is not None:
+                stats.dl_backend_used = f"fallback_cpu ({embedder._load_error})"
+                break
             key = (min(dl_res.id_a, dl_res.id_b), max(dl_res.id_a, dl_res.id_b))
 
             if dl_res.is_match and dl_res.match_type is not None:
@@ -507,7 +561,7 @@ def run_scan(
                     del verified_pairs[key]
 
             _report("Verifying uncertain pairs (DL)", idx, len(to_escalate))
-        if embedder.display_backend:
+        if embedder._load_error is None and embedder.display_backend:
             stats.dl_backend_used = embedder.display_backend
 
     # ------------------------------------------------------------------

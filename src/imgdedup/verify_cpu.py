@@ -341,7 +341,7 @@ def _run_detector_ransac(
         maxIters=2000,
         confidence=0.99,
     )
-    if matrix is None or inlier_mask is None:
+    if matrix is None or inlier_mask is None or not np.isfinite(matrix).all():
         empty.total_matches = len(good)
         return empty
 
