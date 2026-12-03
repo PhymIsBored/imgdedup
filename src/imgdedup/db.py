@@ -21,10 +21,13 @@ from imgdedup.models import (
     ImageRecord,
     MatchPairRecord,
     MatchType,
+    OCRBox,
+    OCRResult,
     ReviewStatus,
 )
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
+SUPPORTED_SCHEMA_VERSIONS = frozenset({"1", "2"})
 
 SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;
@@ -108,6 +111,26 @@ CREATE TABLE IF NOT EXISTS review_flags (
     note TEXT NOT NULL DEFAULT '',
     FOREIGN KEY (image_id) REFERENCES images(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS image_ocr (
+    image_id INTEGER NOT NULL,
+    backend_id TEXT NOT NULL,
+    detected_lang TEXT NOT NULL DEFAULT 'unknown',
+    lang_confidence REAL NOT NULL DEFAULT 0.0,
+    is_textless INTEGER NOT NULL DEFAULT 0,
+    full_text TEXT NOT NULL DEFAULT '',
+    boxes_json TEXT NOT NULL DEFAULT '[]',
+    lang_scores_json TEXT NOT NULL DEFAULT '{}',
+    script_counts_json TEXT NOT NULL DEFAULT '{}',
+    text_box_count INTEGER NOT NULL DEFAULT 0,
+    char_count INTEGER NOT NULL DEFAULT 0,
+    word_count INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL DEFAULT 0.0,
+    PRIMARY KEY (image_id, backend_id),
+    FOREIGN KEY (image_id) REFERENCES images(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_image_ocr_lang ON image_ocr(detected_lang);
 """
 
 
@@ -132,6 +155,67 @@ def _row_to_image(row: sqlite3.Row) -> ImageRecord:
         phash_center=i64_to_u64(int(row["phash_center"])),
         phash_body=i64_to_u64(int(row["phash_body"])),
         phash_edge=i64_to_u64(int(row["phash_edge"])),
+    )
+
+
+def _row_to_ocr(row: sqlite3.Row) -> OCRResult:
+    try:
+        raw_boxes = json.loads(str(row["boxes_json"] or "[]"))
+    except Exception:
+        raw_boxes = []
+    boxes: list[OCRBox] = []
+    if isinstance(raw_boxes, list):
+        for item in raw_boxes:
+            if not isinstance(item, dict):
+                continue
+            raw_bbox = item.get("bbox")
+            if not isinstance(raw_bbox, (list, tuple)) or len(raw_bbox) != 4:
+                continue
+            try:
+                bbox = (
+                    float(raw_bbox[0]),
+                    float(raw_bbox[1]),
+                    float(raw_bbox[2]),
+                    float(raw_bbox[3]),
+                )
+                boxes.append(
+                    OCRBox(
+                        bbox=bbox,
+                        text=str(item.get("text", "")),
+                        confidence=float(item.get("confidence", 0.0)),
+                        script=str(item.get("script", "")),
+                    )
+                )
+            except (TypeError, ValueError):
+                continue
+    try:
+        lang_scores = {
+            str(k): float(v)
+            for k, v in (json.loads(str(row["lang_scores_json"] or "{}")) or {}).items()
+        }
+    except Exception:
+        lang_scores = {}
+    try:
+        script_counts = {
+            str(k): int(v)
+            for k, v in (json.loads(str(row["script_counts_json"] or "{}")) or {}).items()
+        }
+    except Exception:
+        script_counts = {}
+    return OCRResult(
+        image_id=int(row["image_id"]),
+        backend_id=str(row["backend_id"]),
+        detected_lang=str(row["detected_lang"] or "unknown"),
+        lang_confidence=float(row["lang_confidence"] or 0.0),
+        is_textless=bool(row["is_textless"]),
+        full_text=str(row["full_text"] or ""),
+        boxes=boxes,
+        lang_scores=lang_scores,
+        script_counts=script_counts,
+        text_box_count=int(row["text_box_count"] or 0),
+        char_count=int(row["char_count"] or 0),
+        word_count=int(row["word_count"] or 0),
+        updated_at=float(row["updated_at"] or 0.0),
     )
 
 
@@ -167,17 +251,22 @@ class DedupDB:
             self.conn.executescript(SCHEMA_SQL)
             self.conn.execute("PRAGMA foreign_keys = ON")
             self.conn.execute("PRAGMA busy_timeout = 5000")
-            if self.get_meta("schema_version") is None:
+            ver = self.get_meta("schema_version")
+            if ver is None or ver != SCHEMA_VERSION:
                 self.set_meta("schema_version", SCHEMA_VERSION)
 
-    def _validate_existing_schema(self) -> None:
+    def _has_table(self, name: str) -> bool:
         row = self.conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='meta'"
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (name,),
         ).fetchone()
-        if row is None:
+        return row is not None
+
+    def _validate_existing_schema(self) -> None:
+        if not self._has_table("meta"):
             return
         ver = self.get_meta("schema_version")
-        if ver is not None and ver != SCHEMA_VERSION:
+        if ver is not None and ver not in SUPPORTED_SCHEMA_VERSIONS:
             self.conn.close()
             raise RuntimeError(
                 f"Unsupported imgdedup database schema_version={ver!r} (expected {SCHEMA_VERSION!r})."
@@ -278,12 +367,13 @@ class DedupDB:
         )
         row = self.conn.execute("SELECT id FROM images WHERE path = ?", (rec.path,)).fetchone()
         img_id = int(row["id"]) if row else int(cur.lastrowid)
-        # If an existing file at this path changed on disk, invalidate stale DL embeddings and review flags
+        # If an existing file at this path changed on disk, invalidate stale DL embeddings, OCR, and review flags
         if existing is not None and (
             int(existing["file_size"]) != rec.file_size
             or int(existing["mtime_ns"]) != rec.mtime_ns
         ):
             self.conn.execute("DELETE FROM dl_embeddings WHERE image_id = ?", (img_id,))
+            self.conn.execute("DELETE FROM image_ocr WHERE image_id = ?", (img_id,))
             self.conn.execute("DELETE FROM review_flags WHERE image_id = ?", (img_id,))
         rec.id = img_id
         return img_id
@@ -462,6 +552,127 @@ class DedupDB:
                         ),
                     )
 
+    # ------------------------------------------------------------------
+    # OCR Cache
+    # ------------------------------------------------------------------
+    def save_ocr_result(self, result: OCRResult, *, commit: bool = True) -> None:
+        if result.image_id is None:
+            raise ValueError("OCRResult.image_id must be set before saving")
+        now = result.updated_at if result.updated_at > 0 else time.time()
+        boxes_payload = [
+            {
+                "bbox": [float(v) for v in b.bbox],
+                "text": b.text,
+                "confidence": float(b.confidence),
+                "script": b.script,
+            }
+            for b in result.boxes
+        ]
+        self.conn.execute(
+            """
+            INSERT INTO image_ocr (
+                image_id, backend_id, detected_lang, lang_confidence, is_textless,
+                full_text, boxes_json, lang_scores_json, script_counts_json,
+                text_box_count, char_count, word_count, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(image_id, backend_id) DO UPDATE SET
+                detected_lang=excluded.detected_lang,
+                lang_confidence=excluded.lang_confidence,
+                is_textless=excluded.is_textless,
+                full_text=excluded.full_text,
+                boxes_json=excluded.boxes_json,
+                lang_scores_json=excluded.lang_scores_json,
+                script_counts_json=excluded.script_counts_json,
+                text_box_count=excluded.text_box_count,
+                char_count=excluded.char_count,
+                word_count=excluded.word_count,
+                updated_at=excluded.updated_at
+            """,
+            (
+                int(result.image_id),
+                result.backend_id,
+                result.detected_lang,
+                float(result.lang_confidence),
+                int(bool(result.is_textless)),
+                result.full_text,
+                json.dumps(boxes_payload, ensure_ascii=False),
+                json.dumps(result.lang_scores, ensure_ascii=False),
+                json.dumps(result.script_counts, ensure_ascii=False),
+                int(result.text_box_count),
+                int(result.char_count),
+                int(result.word_count),
+                float(now),
+            ),
+        )
+        if commit:
+            self.conn.commit()
+
+    def get_ocr_result(
+        self,
+        image_id: int,
+        backend_id: str | None = None,
+    ) -> OCRResult | None:
+        if not self._has_table("image_ocr"):
+            return None
+        if backend_id is not None:
+            row = self.conn.execute(
+                "SELECT * FROM image_ocr WHERE image_id = ? AND backend_id = ?",
+                (image_id, backend_id),
+            ).fetchone()
+        else:
+            row = self.conn.execute(
+                "SELECT * FROM image_ocr WHERE image_id = ? ORDER BY updated_at DESC LIMIT 1",
+                (image_id,),
+            ).fetchone()
+        return _row_to_ocr(row) if row else None
+
+    def get_ocr_results_for_ids(
+        self,
+        image_ids: list[int],
+        backend_id: str | None = None,
+    ) -> dict[int, OCRResult]:
+        if not image_ids or not self._has_table("image_ocr"):
+            return {}
+        out: dict[int, OCRResult] = {}
+        # Chunk IN queries safely below SQLite parameter limit
+        chunk_size = 500
+        for start in range(0, len(image_ids), chunk_size):
+            chunk = image_ids[start : start + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            if backend_id is not None:
+                rows = self.conn.execute(
+                    f"SELECT * FROM image_ocr WHERE backend_id = ? AND image_id IN ({placeholders})",
+                    (backend_id, *chunk),
+                ).fetchall()
+                for r in rows:
+                    res = _row_to_ocr(r)
+                    assert res.image_id is not None
+                    out[res.image_id] = res
+            else:
+                rows = self.conn.execute(
+                    f"SELECT * FROM image_ocr WHERE image_id IN ({placeholders}) ORDER BY updated_at DESC",
+                    tuple(chunk),
+                ).fetchall()
+                for r in rows:
+                    img_id = int(r["image_id"])
+                    if img_id not in out:
+                        out[img_id] = _row_to_ocr(r)
+        return out
+
+    def get_latest_ocr_map(self) -> dict[int, OCRResult]:
+        """Load the most recently updated OCR result per image."""
+        if not self._has_table("image_ocr"):
+            return {}
+        rows = self.conn.execute(
+            "SELECT * FROM image_ocr ORDER BY updated_at DESC"
+        ).fetchall()
+        out: dict[int, OCRResult] = {}
+        for r in rows:
+            img_id = int(r["image_id"])
+            if img_id not in out:
+                out[img_id] = _row_to_ocr(r)
+        return out
+
     def get_groups(
         self,
         *,
@@ -469,7 +680,7 @@ class DedupDB:
         only_unreviewed: bool = False,
         only_flagged_delete: bool = False,
     ) -> list[DuplicateGroup]:
-        """Load duplicate groups with members, review flags, and pairwise match metadata."""
+        """Load duplicate groups with members, review flags, OCR cache, and pairwise match metadata."""
         grp_rows = self.conn.execute(
             "SELECT * FROM groups ORDER BY group_id ASC"
         ).fetchall()
@@ -481,6 +692,7 @@ class DedupDB:
             SELECT gm.group_id, gm.recommended_keep, gm.best_match_type,
                    gm.best_confidence, gm.verification_path,
                    COALESCE(rf.status, 'unreviewed') AS review_status,
+                   COALESCE(rf.note, '') AS review_note,
                    i.*
             FROM group_members gm
             JOIN images i ON i.id = gm.image_id
@@ -488,6 +700,9 @@ class DedupDB:
             ORDER BY gm.group_id ASC, i.width * i.height DESC, i.file_size DESC, i.path ASC
             """
         ).fetchall()
+
+        member_ids = [int(r["id"]) for r in member_rows]
+        ocr_map = self.get_ocr_results_for_ids(member_ids)
 
         members_by_group: dict[int, list[GroupMember]] = {}
         group_by_img: dict[int, int] = {}
@@ -505,6 +720,8 @@ class DedupDB:
                     best_match_type=bmt,
                     best_confidence=float(r["best_confidence"]),
                     verification_path=str(r["verification_path"]),
+                    flag_note=str(r["review_note"] or ""),
+                    ocr=ocr_map.get(img.id),
                 )
             )
 
@@ -702,6 +919,68 @@ class DedupDB:
             )
         return self._apply_exact_flags_by_buckets(buckets)
 
+    def apply_flag_decisions(
+        self,
+        decisions: list[tuple[int, ReviewStatus, str]],
+    ) -> tuple[int, int]:
+        """Atomically apply auto-flag `(image_id, status, note)` decisions.
+
+        Safety invariant: NEVER overwrites existing KEEP or DISMISSED flags.
+        Returns `(kept_applied, delete_applied)`.
+        """
+        if not decisions:
+            return 0, 0
+
+        ids = sorted({int(img_id) for img_id, _, _ in decisions})
+        existing: dict[int, str] = {}
+        chunk_size = 500
+        for start in range(0, len(ids), chunk_size):
+            chunk = ids[start : start + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self.conn.execute(
+                f"SELECT image_id, status FROM review_flags WHERE image_id IN ({placeholders})",
+                tuple(chunk),
+            ).fetchall()
+            for r in rows:
+                existing[int(r["image_id"])] = str(r["status"])
+
+        now = time.time()
+        to_upsert: list[tuple[int, str, float, str]] = []
+        kept = 0
+        deleted = 0
+        seen: set[int] = set()
+        for img_id, status, note in decisions:
+            img_id = int(img_id)
+            if img_id in seen:
+                continue
+            seen.add(img_id)
+            if status == ReviewStatus.UNREVIEWED:
+                continue
+            cur = existing.get(img_id, ReviewStatus.UNREVIEWED.value)
+            if cur in (ReviewStatus.KEEP.value, ReviewStatus.DISMISSED.value):
+                # Never overwrite manual or prior KEEP / DISMISSED choices
+                continue
+            to_upsert.append((img_id, status.value, now, note))
+            if status == ReviewStatus.KEEP:
+                kept += 1
+            elif status == ReviewStatus.DELETE:
+                deleted += 1
+
+        if to_upsert:
+            with self.conn:
+                self.conn.executemany(
+                    """
+                    INSERT INTO review_flags(image_id, status, updated_at, note)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(image_id) DO UPDATE SET
+                        status=excluded.status,
+                        updated_at=excluded.updated_at,
+                        note=excluded.note
+                    """,
+                    to_upsert,
+                )
+        return kept, deleted
+
     def get_flagged_for_deletion(self) -> list[tuple[int, GroupMember]]:
         """Return list of (group_id, GroupMember) for all images flagged DELETE."""
         flagged: list[tuple[int, GroupMember]] = []
@@ -717,6 +996,7 @@ class DedupDB:
         by_type: dict[str, int] = {t.value: 0 for t in MatchType}
         status_counts: dict[str, int] = {s.value: 0 for s in ReviewStatus}
         reclaimable_bytes = 0
+        ocr_lang_counts: dict[str, int] = {}
 
         for g in groups:
             by_type[g.primary_match_type.value] = by_type.get(g.primary_match_type.value, 0) + 1
@@ -724,6 +1004,15 @@ class DedupDB:
                 status_counts[m.status.value] = status_counts.get(m.status.value, 0) + 1
                 if m.status == ReviewStatus.DELETE:
                     reclaimable_bytes += m.image.file_size
+                if m.ocr is not None:
+                    lbl = "textless" if m.ocr.is_textless else (m.ocr.detected_lang or "unknown")
+                    ocr_lang_counts[lbl] = ocr_lang_counts.get(lbl, 0) + 1
+
+        ocr_cached_images = 0
+        if self._has_table("image_ocr"):
+            ocr_cached_images = int(
+                self.conn.execute("SELECT COUNT(DISTINCT image_id) FROM image_ocr").fetchone()[0]
+            )
 
         return {
             "db_path": str(self.db_path),
@@ -734,6 +1023,9 @@ class DedupDB:
             "flagged_delete_bytes": reclaimable_bytes,
             "last_scan_roots": json.loads(self.get_meta("last_scan_roots", "[]") or "[]"),
             "last_dl_backend": self.get_meta("last_dl_backend", "off"),
+            "last_ocr_backend": self.get_meta("last_ocr_backend", "off"),
+            "ocr_cached_images": ocr_cached_images,
+            "ocr_lang_counts": ocr_lang_counts,
         }
 
     def backup_to(self, dest_path: Path | str) -> Path:
@@ -820,11 +1112,29 @@ class DedupDB:
                             "has_caption_bar": m.image.has_caption_bar,
                             "content_hash": m.image.content_hash,
                             "status": m.status.value,
+                            "flag_note": m.flag_note,
                             "best_match_type": (
                                 m.best_match_type.value if m.best_match_type else None
                             ),
                             "best_confidence": m.best_confidence,
                             "verification_path": m.verification_path,
+                            "ocr": (
+                                {
+                                    "backend_id": m.ocr.backend_id,
+                                    "detected_lang": m.ocr.detected_lang,
+                                    "lang_confidence": m.ocr.lang_confidence,
+                                    "is_textless": m.ocr.is_textless,
+                                    "short_badge": m.ocr.short_badge,
+                                    "text_box_count": m.ocr.text_box_count,
+                                    "char_count": m.ocr.char_count,
+                                    "word_count": m.ocr.word_count,
+                                    "lang_scores": m.ocr.lang_scores,
+                                    "script_counts": m.ocr.script_counts,
+                                    "full_text": m.ocr.full_text,
+                                }
+                                if m.ocr is not None
+                                else None
+                            ),
                         }
                         for m in g.members
                     ],

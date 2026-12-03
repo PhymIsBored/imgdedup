@@ -41,6 +41,52 @@ class DLMode(str, Enum):
     ALWAYS = "always"
 
 
+class OCRMode(str, Enum):
+    OFF = "off"
+    AUTO = "auto"
+    ALWAYS = "always"
+
+
+@dataclass(slots=True)
+class OCRBox:
+    """Single detected text region with normalized [0..1] bounding box."""
+
+    bbox: tuple[float, float, float, float]  # (x1, y1, x2, y2) in [0.0, 1.0]
+    text: str
+    confidence: float = 1.0
+    script: str = ""
+
+
+@dataclass(slots=True)
+class OCRResult:
+    """Cached OCR + language identification result for a single image."""
+
+    image_id: int | None
+    backend_id: str
+    detected_lang: str = "unknown"  # ISO-639-1 ('en', 'ja', ...) or 'none' | 'mixed' | 'unknown'
+    lang_confidence: float = 0.0
+    is_textless: bool = False
+    full_text: str = ""
+    boxes: list[OCRBox] = field(default_factory=list)
+    lang_scores: dict[str, float] = field(default_factory=dict)
+    script_counts: dict[str, int] = field(default_factory=dict)
+    text_box_count: int = 0
+    char_count: int = 0
+    word_count: int = 0
+    updated_at: float = 0.0
+
+    @property
+    def short_badge(self) -> str:
+        """Compact label for tables and headers (e.g. 'EN 96%', 'JA 99%', 'TEXTLESS')."""
+        if self.is_textless or self.detected_lang == "none":
+            return "TEXTLESS"
+        lang = (self.detected_lang or "unknown").upper()
+        if lang in ("UNKNOWN", "MIXED"):
+            return lang
+        pct = int(round(max(0.0, min(1.0, self.lang_confidence)) * 100))
+        return f"{lang} {pct}%"
+
+
 @dataclass(slots=True)
 class ImageRecord:
     id: int | None
@@ -113,6 +159,8 @@ class GroupMember:
     best_match_type: MatchType | None = None
     best_confidence: float = 0.0
     verification_path: str = ""
+    flag_note: str = ""
+    ocr: OCRResult | None = None
 
 
 @dataclass(slots=True)
@@ -147,4 +195,12 @@ class ScanStats:
     dl_recall_candidates: int = 0
     total_groups: int = 0
     dl_backend_used: str = "off"
+    ocr_backend_used: str = "off"
+    ocr_images_processed: int = 0
+    ocr_images_cached: int = 0
+    ocr_images_failed: int = 0
+    auto_flagged_keep: int = 0
+    auto_flagged_delete: int = 0
+    auto_flagged_groups: int = 0
+    auto_skipped_ambiguous_groups: int = 0
     elapsed_seconds: float = 0.0

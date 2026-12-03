@@ -34,8 +34,21 @@ from rich.table import Table
 from imgdedup import __version__
 from imgdedup.db import DedupDB
 from imgdedup.io_utils import format_bytes, sanitize_for_terminal, verify_content_hash
-from imgdedup.models import DLMode, ImageRecord, MatchType, ReviewStatus, ScanProfile
-from imgdedup.pipeline import run_scan
+from imgdedup.models import DLMode, ImageRecord, MatchType, OCRMode, ReviewStatus, ScanProfile
+from imgdedup.ocr import (
+    BEST_GPU_OCR_MODEL,
+    BEST_OCR_MODEL,
+    DEFAULT_OCR_MODEL,
+    OCRModelInfo,
+    has_fasttext,
+    has_hayai_deps,
+    has_rapidocr,
+    list_curated_ocr_models,
+    ocr_backend_status,
+    validate_ocr_model,
+)
+from imgdedup.pipeline import run_ocr_on_groups, run_scan
+from imgdedup.policy import evaluate_language_policy, parse_prefer_langs
 from imgdedup.preview import ImageProtocol, detect_image_protocol
 from imgdedup.verify_dl import (
     BEST_DINOV2_MODEL,
@@ -240,14 +253,47 @@ def _resolve_scan_preset(
             False,
         )
 
+    eff_dl = dl if dl is not None else p_dl
+    # Explicit --dl-recall on a CPU-only preset (e.g. --quality fast --dl-recall)
+    # should enable DL rather than being silently ignored.
+    if dl is None and dl_recall is True and eff_dl == DLMode.OFF:
+        eff_dl = DLMode.AUTO
+
+    # Explicit --dl off disables all DL stages, including preset-inherited dl_recall.
+    if eff_dl == DLMode.OFF:
+        eff_dl_recall = False
+    else:
+        eff_dl_recall = dl_recall if dl_recall is not None else p_recall
+
     return (
         eff_quality,
-        dl if dl is not None else p_dl,
-        dl_recall if dl_recall is not None else p_recall,
+        eff_dl,
+        eff_dl_recall,
         dl_model if dl_model is not None else p_model,
         allow_rotation if allow_rotation is not None else p_rot,
         exhaustive if exhaustive is not None else p_exh,
     )
+
+
+def _resolve_ocr_preset(
+    quality: ScanQuality,
+    *,
+    ocr: OCRMode | None = None,
+    ocr_model: str | None = None,
+) -> tuple[OCRMode, str]:
+    """Resolve default OCR mode and model for a scan quality preset."""
+    if quality == ScanQuality.FAST:
+        p_ocr, p_model = OCRMode.OFF, DEFAULT_OCR_MODEL
+    elif quality == ScanQuality.BEST_GPU:
+        p_ocr, p_model = OCRMode.AUTO, BEST_GPU_OCR_MODEL
+    elif quality == ScanQuality.BEST:
+        p_ocr, p_model = OCRMode.AUTO, BEST_OCR_MODEL
+    else:
+        p_ocr, p_model = OCRMode.AUTO, DEFAULT_OCR_MODEL
+
+    eff_ocr = ocr if ocr is not None else p_ocr
+    eff_model = validate_ocr_model(ocr_model if ocr_model is not None else p_model)
+    return eff_ocr, eff_model
 
 
 def _open_db(
@@ -370,6 +416,50 @@ def scan(
         Optional[Path],
         typer.Option("--onnx-model", help="Optional local ONNX embedding model path."),
     ] = None,
+    ocr: Annotated[
+        Optional[OCRMode],
+        typer.Option(
+            "--ocr",
+            case_sensitive=False,
+            help=(
+                "Override preset OCR mode on duplicate groups: off | auto (edited_text groups "
+                "when OCR deps are installed) | always (all non-exact duplicate groups)."
+            ),
+        ),
+    ] = None,
+    ocr_model: Annotated[
+        Optional[str],
+        typer.Option(
+            "--ocr-model",
+            help="Override preset OCR model (rapidocr-mobile, rapidocr-server, hayai-v2.7, ...).",
+        ),
+    ] = None,
+    prefer_lang: Annotated[
+        Optional[str],
+        typer.Option(
+            "--prefer-lang",
+            help=(
+                "Auto-flag duplicate groups to prefer language(s), e.g. 'en' or 'en,ja' "
+                "(automatically enables OCR on non-exact duplicate groups; never deletes on disk)."
+            ),
+        ),
+    ] = None,
+    min_lang_confidence: Annotated[
+        float,
+        typer.Option(
+            "--min-lang-confidence",
+            min=0.0,
+            max=1.0,
+            help="Minimum OCR language confidence (0..1) required for --prefer-lang auto-flagging.",
+        ),
+    ] = 0.75,
+    drop_textless: Annotated[
+        bool,
+        typer.Option(
+            "--drop-textless",
+            help="With --prefer-lang, also flag clean/textless copies for deletion when a preferred copy exists.",
+        ),
+    ] = False,
     allow_rotation: Annotated[
         Optional[bool],
         typer.Option(
@@ -446,6 +536,7 @@ def scan(
 
     try:
         req_dev = validate_dl_device(dl_device)
+        eff_prefer_langs = parse_prefer_langs(prefer_lang) if prefer_lang is not None else None
     except ValueError as exc:
         console.print(f"[red]Error:[/red] {_esc(exc)}")
         raise typer.Exit(code=1)
@@ -467,6 +558,40 @@ def scan(
         allow_rotation=allow_rotation,
         exhaustive=exhaustive,
     )
+
+    try:
+        eff_ocr, eff_ocr_model = _resolve_ocr_preset(
+            eff_quality, ocr=ocr, ocr_model=ocr_model
+        )
+    except ValueError as exc:
+        console.print(f"[red]Error:[/red] {_esc(exc)}")
+        raise typer.Exit(code=1)
+
+    if eff_prefer_langs is not None and eff_ocr == OCRMode.OFF:
+        eff_ocr = OCRMode.ALWAYS
+
+    # If --best-gpu selected Hayai OCR but no GPU is available on auto device, fall back to RapidOCR server
+    if (
+        eff_ocr != OCRMode.OFF
+        and eff_quality == ScanQuality.BEST_GPU
+        and ocr_model is None
+        and req_dev == "auto"
+        and eff_ocr_model == BEST_GPU_OCR_MODEL
+        and not has_gpu_accelerator()
+    ):
+        eff_ocr_model = BEST_OCR_MODEL
+
+    if eff_prefer_langs is not None or eff_ocr == OCRMode.ALWAYS:
+        ocr_ok, ocr_desc = ocr_backend_status(eff_ocr_model, req_dev)
+        if not ocr_ok:
+            console.print(f"[red]Error:[/red] OCR requested, but backend is unavailable: {_esc(ocr_desc)}")
+            raise typer.Exit(code=1)
+
+    if dl == DLMode.OFF and dl_recall is True:
+        console.print(
+            "[bold yellow]Warning:[/bold yellow] [bold]--dl off[/bold] disables deep learning; "
+            "ignoring [bold]--dl-recall[/bold]."
+        )
 
     if eff_dl != DLMode.OFF:
         dl_ok, dl_desc = dl_backend_status(onnx_model, model_name=eff_dl_model)
@@ -493,9 +618,16 @@ def scan(
                     else "nix develop .#dl"
                 )
                 flag_label = "--best-gpu" if eff_quality == ScanQuality.BEST_GPU else "--best"
+                cpu_mode_parts: list[str] = []
+                if eff_exhaustive:
+                    cpu_mode_parts.append("exhaustive")
+                cpu_mode_parts.append("CPU")
+                if eff_allow_rotation:
+                    cpu_mode_parts.append("+ rotation")
+                cpu_mode_desc = " ".join(cpu_mode_parts)
                 console.print(
                     f"[bold yellow]Warning:[/bold yellow] [bold]{flag_label}[/bold] requested, but deep-learning "
-                    f"dependencies are unavailable{reason}. Continuing with exhaustive CPU + rotation "
+                    f"dependencies are unavailable{reason}. Continuing with {cpu_mode_desc} "
                     f"matching. Run inside [bold cyan]{shell_hint}[/bold cyan] to enable Stage 4 DL."
                 )
             elif (
@@ -548,6 +680,12 @@ def scan(
                 dl_model=eff_dl_model,
                 dl_device=dl_device,
                 onnx_model=onnx_model,
+                ocr_mode=eff_ocr,
+                ocr_model=eff_ocr_model,
+                ocr_device=dl_device,
+                prefer_langs=eff_prefer_langs,
+                min_lang_confidence=min_lang_confidence,
+                drop_textless=drop_textless,
                 allow_rotation=eff_allow_rotation,
                 exhaustive=eff_exhaustive,
                 workers=workers,
@@ -562,22 +700,41 @@ def scan(
 
     # Display crisp summary
     by_t = summary["groups_by_type"]
+    cand_label = f"{stats.candidate_pairs} visual candidates"
+    if stats.dl_recall_candidates > 0:
+        cand_label += f" ({stats.dl_recall_candidates} from DL recall)"
     lines = [
         f"[bold]Database:[/bold] {_esc(summary['db_path'])}",
         f"[bold]Scanned:[/bold] {stats.total_files} images "
         f"({stats.indexed_files} newly indexed, {stats.cached_files} cached, {stats.failed_files} failed) "
         f"in [cyan]{stats.elapsed_seconds:.2f}s[/cyan]",
         f"[bold]Pipeline:[/bold] {stats.exact_pairs} exact pairs | "
-        f"{stats.candidate_pairs} visual candidates -> {stats.cpu_verified_pairs} CPU verified | "
+        f"{cand_label} -> {stats.cpu_verified_pairs} CPU verified | "
         f"DL escalated: {stats.dl_escalated_pairs} (confirmed: {stats.dl_confirmed_pairs})",
         f"[bold]Quality:[/bold] {eff_quality.value}  |  [bold]DL Backend:[/bold] {_esc(stats.dl_backend_used)}",
-        "",
-        f"[bold]Duplicate Groups Found:[/bold] [bold yellow]{stats.total_groups}[/bold yellow]  "
-        f"([green]exact={by_t['exact']}[/green], "
-        f"[cyan]reencoded={by_t['reencoded']}[/cyan], "
-        f"[magenta]edited_text={by_t['edited_text']}[/magenta], "
-        f"[yellow]similar_variant={by_t['similar_variant']}[/yellow])",
     ]
+    if stats.ocr_backend_used != "off" or stats.ocr_images_processed > 0 or stats.ocr_images_cached > 0:
+        lines.append(
+            f"[bold]OCR:[/bold] {_esc(stats.ocr_backend_used)} "
+            f"({stats.ocr_images_processed} processed, {stats.ocr_images_cached} cached, {stats.ocr_images_failed} failed)"
+        )
+    if eff_prefer_langs:
+        lines.append(
+            f"[bold]Auto-flag (--prefer-lang {','.join(eff_prefer_langs)}):[/bold] "
+            f"[green]keep={stats.auto_flagged_keep}[/green], "
+            f"[red]delete={stats.auto_flagged_delete}[/red] across {stats.auto_flagged_groups} group(s) "
+            f"({stats.auto_skipped_ambiguous_groups} ambiguous/skipped left unreviewed)"
+        )
+    lines.extend(
+        [
+            "",
+            f"[bold]Duplicate Groups Found:[/bold] [bold yellow]{stats.total_groups}[/bold yellow]  "
+            f"([green]exact={by_t['exact']}[/green], "
+            f"[cyan]reencoded={by_t['reencoded']}[/cyan], "
+            f"[magenta]edited_text={by_t['edited_text']}[/magenta], "
+            f"[yellow]similar_variant={by_t['similar_variant']}[/yellow])",
+        ]
+    )
     if json_out is not None:
         lines.append(f"[bold]JSON Report:[/bold] {_esc(json_out.expanduser().resolve())}")
 
@@ -681,7 +838,137 @@ def status(
     )
     table.add_row("Reclaimable (flagged)", format_bytes(s["flagged_delete_bytes"]))
     table.add_row("Last DL backend", _esc(s["last_dl_backend"]))
+    if s.get("last_ocr_backend", "off") != "off" or s.get("ocr_cached_images", 0) > 0:
+        table.add_row(
+            "Last OCR backend",
+            f"{_esc(s.get('last_ocr_backend', 'off'))} ({s.get('ocr_cached_images', 0)} cached)",
+        )
+        lang_counts = s.get("ocr_lang_counts") or {}
+        if lang_counts:
+            lang_summary = "  ".join(
+                f"{_esc(k)}={v}" for k, v in sorted(lang_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+            )
+            table.add_row("OCR languages (groups)", lang_summary)
     console.print(table)
+
+
+@app.command("ocr")
+def ocr_groups(
+    ctx: typer.Context,
+    db: Annotated[
+        Optional[Path],
+        typer.Option("--db", hidden=True),
+    ] = None,
+    model: Annotated[
+        Optional[str],
+        typer.Option(
+            "--model",
+            "-m",
+            help="OCR model: rapidocr-mobile | rapidocr-server | hayai-v2.7 | rapidocr-v6-small | rapidocr-v6-medium | rapidocr-en.",
+        ),
+    ] = None,
+    quality: Annotated[
+        Optional[ScanQuality],
+        typer.Option(
+            "--quality",
+            "-q",
+            case_sensitive=False,
+            help="Preset shortcut to pick OCR model (balanced=rapidocr-mobile, best=rapidocr-server, best-gpu=hayai-v2.7).",
+        ),
+    ] = None,
+    device: Annotated[
+        Optional[str],
+        typer.Option("--device", help="Device for GPU OCR (auto | cuda | cpu | mps)."),
+    ] = None,
+    edited_only: Annotated[
+        bool,
+        typer.Option("--edited-only", help="Only run OCR on edited_text groups."),
+    ] = False,
+    all_groups: Annotated[
+        bool,
+        typer.Option("--all-groups", help="Include exact-duplicate groups as well (deduplicated by hash)."),
+    ] = False,
+    group: Annotated[
+        Optional[list[int]],
+        typer.Option("--group", "-g", help="Run OCR only on specific group ID(s)."),
+    ] = None,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Re-run OCR even if cached results exist for this backend."),
+    ] = False,
+) -> None:
+    """Run or refresh OCR language detection on duplicate groups in an existing DB."""
+    eff_db = _effective_db(ctx, db)
+    try:
+        req_dev = validate_dl_device(device)
+        if model is not None:
+            eff_model = validate_ocr_model(model)
+        elif quality is not None:
+            _, eff_model = _resolve_ocr_preset(quality, ocr=OCRMode.ALWAYS, ocr_model=None)
+        else:
+            eff_model = DEFAULT_OCR_MODEL
+    except ValueError as exc:
+        console.print(f"[red]Error:[/red] {_esc(exc)}")
+        raise typer.Exit(code=1)
+
+    ocr_ok, ocr_desc = ocr_backend_status(eff_model, req_dev)
+    if not ocr_ok:
+        console.print(f"[red]Error:[/red] OCR backend unavailable: {_esc(ocr_desc)}")
+        raise typer.Exit(code=1)
+
+    mode = OCRMode.AUTO if edited_only else OCRMode.ALWAYS
+
+    with _open_db(eff_db, must_exist=True) as store:
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            MofNCompleteColumn(),
+            TimeElapsedColumn(),
+            console=console,
+            transient=True,
+        ) as prog:
+            tasks: dict[str, int] = {}
+
+            def _cb(stage: str, current: int, total: int) -> None:
+                if stage not in tasks:
+                    tasks[stage] = prog.add_task(stage, total=max(total, 1))
+                prog.update(tasks[stage], completed=current, total=max(total, 1))
+
+            try:
+                backend_label, processed, cached, failed = run_ocr_on_groups(
+                    store,
+                    ocr_mode=mode,
+                    ocr_model=eff_model,
+                    ocr_device=req_dev,
+                    group_ids=group,
+                    all_groups=all_groups,
+                    force=force,
+                    strict_backend=True,
+                    progress=_cb,
+                )
+            except Exception as exc:
+                console.print(f"[red]Error:[/red] {_esc(exc)}")
+                raise typer.Exit(code=1)
+
+        summary = store.get_summary()
+
+    lang_counts = summary.get("ocr_lang_counts") or {}
+    lang_str = (
+        ", ".join(f"{k}={v}" for k, v in sorted(lang_counts.items(), key=lambda kv: (-kv[1], kv[0])))
+        if lang_counts
+        else "none"
+    )
+    console.print(
+        f"[green]OCR complete[/green] ({_esc(backend_label)}): "
+        f"{processed} processed, {cached} cached, {failed} failed. "
+        f"Languages: {_esc(lang_str)}"
+    )
+    cmd = _esc(_cmd_prefix(eff_db))
+    console.print(
+        f"Next: [bold cyan]{cmd} flag --prefer-lang en --dry-run[/bold cyan]  or  "
+        f"[bold cyan]{cmd} review[/bold cyan]"
+    )
 
 
 @app.command("list")
@@ -726,6 +1013,7 @@ def list_groups(
                         {
                             "path": m.image.path,
                             "status": m.status.value,
+                            "flag_note": m.flag_note,
                             "width": m.image.width,
                             "height": m.image.height,
                             "file_size": m.image.file_size,
@@ -735,6 +1023,17 @@ def list_groups(
                             ),
                             "confidence": m.best_confidence,
                             "verification_path": m.verification_path,
+                            "ocr": (
+                                {
+                                    "detected_lang": m.ocr.detected_lang,
+                                    "lang_confidence": m.ocr.lang_confidence,
+                                    "is_textless": m.ocr.is_textless,
+                                    "short_badge": m.ocr.short_badge,
+                                    "backend_id": m.ocr.backend_id,
+                                }
+                                if m.ocr is not None
+                                else None
+                            ),
                         }
                         for m in g.members
                     ],
@@ -758,6 +1057,7 @@ def list_groups(
         )
         table.add_column("#", justify="right", style="dim")
         table.add_column("Flag", width=10)
+        table.add_column("Lang", width=10, no_wrap=True)
         table.add_column("Path", overflow="fold")
         table.add_column("Res", justify="right")
         table.add_column("Size", justify="right")
@@ -771,9 +1071,20 @@ def list_groups(
                 ReviewStatus.DISMISSED: "dim cyan",
                 ReviewStatus.UNREVIEWED: "dim",
             }[m.status]
+            if m.ocr is None:
+                lang_cell = "[dim]-[/dim]"
+            elif m.ocr.is_textless or m.ocr.detected_lang == "none":
+                lang_cell = "[cyan]TEXTLESS[/cyan]"
+            elif m.ocr.detected_lang == "en":
+                lang_cell = f"[green]{_esc(m.ocr.short_badge)}[/green]"
+            elif m.ocr.detected_lang in ("mixed", "unknown"):
+                lang_cell = f"[dim]{_esc(m.ocr.short_badge)}[/dim]"
+            else:
+                lang_cell = f"[yellow]{_esc(m.ocr.short_badge)}[/yellow]"
             table.add_row(
                 str(idx),
                 f"[{flag_color}]{m.status.value.upper()}[/{flag_color}]",
+                lang_cell,
                 _esc(m.image.path),
                 f"{m.image.width}x{m.image.height}",
                 format_bytes(m.image.file_size),
@@ -813,10 +1124,61 @@ def flag(
             help="Flag byte-identical duplicate copies across all groups (keeps one per hash).",
         ),
     ] = False,
+    prefer_lang: Annotated[
+        Optional[str],
+        typer.Option(
+            "--prefer-lang",
+            help=(
+                "Auto-flag duplicate groups to prefer OCR language(s), e.g. 'en' or 'en,ja' "
+                "(requires cached OCR via 'imgdedup ocr' or 'scan --ocr')."
+            ),
+        ),
+    ] = None,
+    min_confidence: Annotated[
+        float,
+        typer.Option(
+            "--min-confidence",
+            min=0.0,
+            max=1.0,
+            help="Minimum OCR language confidence (0..1) for --prefer-lang auto-flagging.",
+        ),
+    ] = 0.75,
+    drop_textless: Annotated[
+        bool,
+        typer.Option(
+            "--drop-textless",
+            help="With --prefer-lang, also flag clean/textless copies for deletion when a preferred copy exists.",
+        ),
+    ] = False,
+    diff_weight: Annotated[
+        bool,
+        typer.Option(
+            "--diff-weight/--no-diff-weight",
+            help="Weight OCR boxes inside edited diff regions higher than unchanged background text.",
+        ),
+    ] = True,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Preview --prefer-lang flag decisions without modifying the database.",
+        ),
+    ] = False,
 ) -> None:
     """Flag or unflag files in the review DB (never deletes files on disk)."""
     eff_db = _effective_db(ctx, db)
-    with _open_db(eff_db, must_exist=True) as store:
+    eff_prefer_langs: list[str] | None = None
+    if prefer_lang is not None:
+        try:
+            eff_prefer_langs = parse_prefer_langs(prefer_lang)
+        except ValueError as exc:
+            console.print(f"[red]Error:[/red] {_esc(exc)}")
+            raise typer.Exit(code=1)
+
+    has_mutating_opts = bool(delete or keep or clear or dismiss_group or auto_exact)
+    open_ro = dry_run and not has_mutating_opts
+
+    with _open_db(eff_db, must_exist=True, read_only=open_ro) as store:
         changed = 0
 
         for status_val, path_list in (
@@ -847,8 +1209,76 @@ def flag(
             )
             changed += total_flagged
 
+        if eff_prefer_langs is not None:
+            groups = store.get_groups()
+            has_any_ocr_data = any(m.ocr is not None for g in groups for m in g.members)
+            if not has_any_ocr_data:
+                cmd = _esc(_cmd_prefix(eff_db))
+                console.print(
+                    "[yellow]No OCR results found in database.[/yellow] "
+                    f"Run [bold cyan]{cmd} ocr[/bold cyan] first."
+                )
+                return
+
+            ev = evaluate_language_policy(
+                groups,
+                prefer_langs=eff_prefer_langs,
+                min_confidence=min_confidence,
+                drop_textless=drop_textless,
+                use_diff_weighting=diff_weight,
+            )
+            decisions = ev.all_decisions
+
+            if dry_run:
+                if decisions:
+                    tbl = Table(
+                        title=(
+                            f"Dry-run: --prefer-lang {','.join(eff_prefer_langs)} "
+                            f"(min-conf={min_confidence:.2f}, drop-textless={drop_textless})"
+                        )
+                    )
+                    tbl.add_column("Group", justify="right", style="dim")
+                    tbl.add_column("Action", width=8)
+                    tbl.add_column("Lang", width=10)
+                    tbl.add_column("Path", overflow="fold")
+                    tbl.add_column("Reason", overflow="fold")
+                    for d in decisions:
+                        act = (
+                            "[bold green]KEEP[/bold green]"
+                            if d.status == ReviewStatus.KEEP
+                            else "[bold red]DELETE[/bold red]"
+                        )
+                        lang_disp = "TEXTLESS" if d.detected_lang == "none" else f"{d.detected_lang.upper()} {int(round(d.confidence * 100))}%"
+                        tbl.add_row(
+                            f"#{d.group_id}",
+                            act,
+                            _esc(lang_disp),
+                            _esc(d.path),
+                            _esc(d.note),
+                        )
+                    console.print(tbl)
+                console.print(
+                    f"[bold]Dry-run summary:[/bold] would flag [green]keep={ev.keep_count}[/green], "
+                    f"[red]delete={ev.delete_count}[/red] across {ev.groups_with_flags} group(s); "
+                    f"{ev.groups_skipped} group(s) left unreviewed."
+                )
+                return
+
+            kept_n, del_n = store.apply_flag_decisions(
+                [(d.image_id, d.status, d.note) for d in decisions]
+            )
+            console.print(
+                f"Auto-flagged by language ([bold]{','.join(eff_prefer_langs)}[/bold]): "
+                f"kept [green]{kept_n}[/green], flagged [red]{del_n}[/red] for deletion "
+                f"across {ev.groups_with_flags} group(s) "
+                f"({ev.groups_skipped} ambiguous/skipped left unreviewed)."
+            )
+            changed += kept_n + del_n
+
         if changed == 0:
-            console.print("[dim]No flag changes applied. Pass --delete, --keep, --auto-exact, etc.[/dim]")
+            console.print(
+                "[dim]No flag changes applied. Pass --delete, --keep, --auto-exact, or --prefer-lang.[/dim]"
+            )
 
 
 @app.command()
@@ -1291,6 +1721,21 @@ def _model_info_to_dict(m: DLModelInfo) -> dict[str, Any]:
     }
 
 
+def _ocr_model_info_to_dict(m: OCRModelInfo) -> dict[str, Any]:
+    preset_clean = m.preset.rstrip("*") if m.preset != "-" else None
+    return {
+        "name": m.name,
+        "backend": m.backend,
+        "preset": preset_clean,
+        "is_default": m.name == DEFAULT_OCR_MODEL,
+        "size": m.size,
+        "speed": m.speed,
+        "languages": m.languages,
+        "recommended": m.recommended,
+        "features": m.features,
+    }
+
+
 def _stdout_is_tty() -> bool:
     return bool(sys.stdout.isatty())
 
@@ -1334,15 +1779,23 @@ def list_models(
         ),
     ] = None,
 ) -> None:
-    """List Stage 4 deep-learning models and compare their features/trade-offs."""
+    """List Stage 4 deep-learning and OCR models and compare their features/trade-offs."""
     timm_ok = has_torch_timm()
     onnx_ok = has_onnxruntime()
+    rapidocr_ok = has_rapidocr()
+    hayai_ok = has_hayai_deps()
+    fasttext_ok = has_fasttext()
     device_type, gpu_name = dl_device_info() if timm_ok else ("cpu", None)
     env_info = {
         "timm_available": timm_ok,
         "onnx_available": onnx_ok,
         "device": device_type if timm_ok else None,
         "gpu_name": gpu_name,
+    }
+    ocr_env_info = {
+        "rapidocr_available": rapidocr_ok,
+        "hayai_available": hayai_ok,
+        "fasttext_available": fasttext_ok,
     }
     is_tty = _stdout_is_tty()
 
@@ -1353,14 +1806,22 @@ def list_models(
             for m in list_curated_dl_models(full=True)
             if fnmatch.fnmatch(m.name.lower(), pattern.lower())
         ]
+        ocr_matches = [
+            m
+            for m in list_curated_ocr_models(full=True)
+            if fnmatch.fnmatch(m.name.lower(), pattern.lower())
+            or fnmatch.fnmatch(m.features.lower(), pattern.lower())
+        ]
         timm_matches = list_timm_pretrained_models(pattern) if timm_ok else []
 
         if as_json:
             payload = {
                 "environment": env_info,
+                "ocr_environment": ocr_env_info,
                 "full": full,
                 "search": pattern,
                 "curated": [_model_info_to_dict(m) for m in curated_matches],
+                "ocr_curated": [_ocr_model_info_to_dict(m) for m in ocr_matches],
                 "timm_models": timm_matches,
             }
             print(json.dumps(payload, indent=2))
@@ -1370,9 +1831,14 @@ def list_models(
         use_pager = (pager if pager is not None else auto_page) and is_tty
 
         with _pager_ctx(use_pager):
+            if ocr_matches:
+                console.print(f"[bold]Matching OCR models[/bold] ([cyan]{len(ocr_matches)}[/cyan]):")
+                for m in ocr_matches:
+                    console.print(f"  [magenta]{_esc(m.name)}[/magenta] ({m.preset}) — {_esc(m.features)}")
             if timm_ok:
                 if not timm_matches:
-                    console.print(f"[dim]No pretrained timm models match '{_esc(pattern)}'.[/dim]")
+                    if not ocr_matches:
+                        console.print(f"[dim]No pretrained timm models match '{_esc(pattern)}'.[/dim]")
                     return
                 console.print(
                     f"[bold]Matching pretrained timm models[/bold] "
@@ -1384,7 +1850,7 @@ def list_models(
             if curated_matches:
                 for m in curated_matches:
                     console.print(f"  [cyan]{_esc(m.name)}[/cyan] — {_esc(m.features)}")
-            else:
+            elif not ocr_matches:
                 console.print(f"[dim]No curated models match '{_esc(pattern)}'.[/dim]")
             console.print(
                 "[yellow]Note:[/yellow] Install DL dependencies ([bold cyan]nix develop .#dl[/bold cyan]) "
@@ -1393,6 +1859,7 @@ def list_models(
         return
 
     curated = list_curated_dl_models(full=full)
+    ocr_curated = list_curated_ocr_models(full=full)
     extra_timm: list[str] = []
     if full and timm_ok:
         curated_names = {m.name for m in curated if m.backend == "timm"}
@@ -1401,9 +1868,11 @@ def list_models(
     if as_json:
         payload = {
             "environment": env_info,
+            "ocr_environment": ocr_env_info,
             "full": full,
             "search": None,
             "curated": [_model_info_to_dict(m) for m in curated],
+            "ocr_curated": [_ocr_model_info_to_dict(m) for m in ocr_curated],
             "timm_models": extra_timm,
         }
         print(json.dumps(payload, indent=2))
@@ -1437,6 +1906,31 @@ def list_models(
         console.print(table)
         console.print("[dim]* default scan preset (--quality balanced)[/dim]")
 
+        ocr_title = (
+            "OCR & Language-ID Models (all curated variants)"
+            if full
+            else "OCR & Language-ID Models (recommended)"
+        )
+        ocr_table = Table(title=ocr_title, show_lines=False)
+        ocr_table.add_column("OCR Model", style="bold magenta", overflow="fold")
+        ocr_table.add_column("Preset", no_wrap=True)
+        ocr_table.add_column("Size", justify="right", no_wrap=True)
+        ocr_table.add_column("Speed", no_wrap=True)
+        ocr_table.add_column("Languages", no_wrap=True)
+        ocr_table.add_column("Features / Differences", min_width=20)
+
+        for om in ocr_curated:
+            preset_cell = f"[green]{om.preset}[/green]" if om.preset != "-" else "[dim]-[/dim]"
+            ocr_table.add_row(
+                rich_escape(om.name),
+                preset_cell,
+                om.size,
+                om.speed,
+                om.languages,
+                om.features,
+            )
+        console.print(ocr_table)
+
         if timm_ok:
             if device_type != "cpu":
                 gpu_label = gpu_name or device_type.upper()
@@ -1446,12 +1940,17 @@ def list_models(
         else:
             timm_tag = "[yellow]not installed (use nix develop .#dl or .#dl-cuda)[/yellow]"
         onnx_tag = "[green]available[/green]" if onnx_ok else "[dim]not installed[/dim]"
+        rapid_tag = "[green]available[/green]" if rapidocr_ok else "[yellow]not installed (use nix develop .#ocr / .#dl / .#dl-cuda)[/yellow]"
+        hayai_tag = "[green]available[/green]" if hayai_ok else "[dim]not installed (needs .#dl or .#dl-cuda)[/dim]"
+        ft_tag = "[green]available[/green]" if fasttext_ok else "[dim]builtin fallback[/dim]"
         console.print(
-            f"DL backends in current environment: PyTorch/timm={timm_tag}  |  ONNX Runtime={onnx_tag}"
+            f"DL backends: PyTorch/timm={timm_tag}  |  ONNX Runtime={onnx_tag}"
         )
         console.print(
-            "Use with: [bold cyan]imgdedup scan <dir> --dl-model <model>[/bold cyan] "
-            "(or [bold cyan]--onnx-model <file.onnx>[/bold cyan])"
+            f"OCR backends: RapidOCR={rapid_tag}  |  Hayai v2.7={hayai_tag}  |  FastText LID={ft_tag}"
+        )
+        console.print(
+            "Use with: [bold cyan]imgdedup scan <dir> --dl-model <model> --ocr-model <ocr> --prefer-lang en[/bold cyan]"
         )
 
         if not full:

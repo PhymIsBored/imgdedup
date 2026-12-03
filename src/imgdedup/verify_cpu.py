@@ -908,3 +908,81 @@ def verify_pair_cpu(
         verification_path="cpu_ambiguous" if borderline_direct else "cpu_rejected",
         details=details,
     )
+
+
+def compute_pair_diff_masks(
+    rgb_a: np.ndarray,
+    rgb_b: np.ndarray,
+    *,
+    allow_rotation: bool = False,
+    diff_threshold: float = 26.0,
+    max_side: int = 384,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute aligned boolean changed-region masks `(mask_a, mask_b)` for an image pair.
+
+    Each returned mask is a 2D boolean array aligned to its respective image's aspect/frame
+    (at working resolution <= `max_side`), where True marks pixels that differ meaningfully
+    (such as edited/translated speech bubbles or captions). Used for diff-aware OCR weighting.
+    """
+    ha, wa = rgb_a.shape[:2]
+    hb, wb = rgb_b.shape[:2]
+
+    def _downscale(img: np.ndarray) -> np.ndarray:
+        h, w = img.shape[:2]
+        scale = min(1.0, max_side / max(h, w, 1))
+        if scale >= 1.0:
+            return img
+        nw = max(32, int(round(w * scale)))
+        nh = max(32, int(round(h * scale)))
+        return cv2.resize(img, (nw, nh), interpolation=cv2.INTER_AREA)
+
+    a_small = _downscale(rgb_a)
+    b_small = _downscale(rgb_b)
+    sa_h, sa_w = a_small.shape[:2]
+    sb_h, sb_w = b_small.shape[:2]
+
+    # Try RANSAC similarity alignment first (handles crops, borders, aspect tweaks)
+    ransac = align_pair_ransac(a_small, b_small, allow_rotation=allow_rotation)
+    if (
+        ransac.success
+        and ransac.warped_b is not None
+        and ransac.valid_mask is not None
+        and ransac.matrix is not None
+    ):
+        blur_a = cv2.GaussianBlur(a_small, (3, 3), 0).astype(np.float32)
+        blur_b = cv2.GaussianBlur(ransac.warped_b, (3, 3), 0).astype(np.float32)
+        diff_map = np.abs(blur_a - blur_b).mean(axis=2)
+
+        valid = ransac.valid_mask
+        if not valid.all():
+            padded = np.pad(valid.astype(np.uint8), 3, mode="constant", constant_values=1)
+            eroded = cv2.erode(padded, np.ones((7, 7), dtype=np.uint8))[3:-3, 3:-3] > 0
+            if eroded.any():
+                valid = eroded
+
+        changed_a_u8 = ((valid & (diff_map > diff_threshold)).astype(np.uint8)) * 255
+        # Dilate slightly so thin glyph strokes inside changed speech bubbles overlap boxes
+        kernel = np.ones((7, 7), dtype=np.uint8)
+        changed_a_u8 = cv2.dilate(changed_a_u8, kernel, iterations=1)
+
+        inv_m = cv2.invertAffineTransform(ransac.matrix)
+        changed_b_u8 = cv2.warpAffine(
+            changed_a_u8,
+            inv_m,
+            (sb_w, sb_h),
+            flags=cv2.INTER_NEAREST,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
+        return changed_a_u8 > 0, changed_b_u8 > 0
+
+    # Direct resized fallback when aspect ratios match closely or RANSAC had few keypoints
+    b_resized = cv2.resize(b_small, (sa_w, sa_h), interpolation=cv2.INTER_AREA)
+    blur_a = cv2.GaussianBlur(a_small, (3, 3), 0).astype(np.float32)
+    blur_b = cv2.GaussianBlur(b_resized, (3, 3), 0).astype(np.float32)
+    diff_map = np.abs(blur_a - blur_b).mean(axis=2)
+    changed_a_u8 = ((diff_map > diff_threshold).astype(np.uint8)) * 255
+    kernel = np.ones((7, 7), dtype=np.uint8)
+    changed_a_u8 = cv2.dilate(changed_a_u8, kernel, iterations=1)
+    changed_b_u8 = cv2.resize(changed_a_u8, (sb_w, sb_h), interpolation=cv2.INTER_NEAREST)
+    return changed_a_u8 > 0, changed_b_u8 > 0

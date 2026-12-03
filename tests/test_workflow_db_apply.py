@@ -958,17 +958,39 @@ def test_cli_scan_quality_presets_and_overrides(tmp_path: Path, monkeypatch) -> 
     assert res.exit_code == 0, res.output
     assert "nix develop .#dl" not in res.output
     assert captured[-1]["dl_mode"] == DLMode.OFF
+    assert captured[-1]["dl_recall"] is False
     assert captured[-1]["exhaustive"] is False
     assert captured[-1]["allow_rotation"] is True
 
-    # 4) --best-gpu with DL missing warns recommending .#dl-cuda
+    # 3b) --quality fast with explicit --dl-recall promotes DL from off -> auto so override takes effect
+    res = runner.invoke(
+        app,
+        ["--db", str(db_path), "scan", str(img_dir), "--quality", "fast", "--dl-recall"],
+        env=wide,
+    )
+    assert res.exit_code == 0, res.output
+    assert captured[-1]["dl_mode"] == DLMode.AUTO
+    assert captured[-1]["dl_recall"] is True
+
+    # 4) --best-gpu with DL missing warns recommending .#dl-cuda (and honors --no-exhaustive in warning text)
     from imgdedup.verify_dl import BEST_GPU_DINOV2_MODEL
 
     res = runner.invoke(app, ["--db", str(db_path), "scan", str(img_dir), "--best-gpu"], env=wide)
     assert res.exit_code == 0, res.output
     assert "nix develop .#dl-cuda" in res.output
+    assert "Continuing with exhaustive CPU + rotation" in res.output
     assert captured[-1]["dl_model"] == BEST_GPU_DINOV2_MODEL
     assert "Quality: best-gpu" in res.output
+
+    res = runner.invoke(
+        app,
+        ["--db", str(db_path), "scan", str(img_dir), "--best-gpu", "--no-exhaustive"],
+        env=wide,
+    )
+    assert res.exit_code == 0, res.output
+    assert "Continuing with CPU + rotation" in res.output
+    assert "exhaustive" not in res.output
+    assert captured[-1]["exhaustive"] is False
 
     # 5) --best-gpu with CPU-only DL falls back cleanly to BEST_DINOV2_MODEL to avoid 4.5GB CPU crawl
     monkeypatch.setattr(
@@ -997,6 +1019,39 @@ def test_cli_scan_quality_presets_and_overrides(tmp_path: Path, monkeypatch) -> 
     assert captured[-1]["allow_rotation"] is True
     assert captured[-1]["exhaustive"] is True
     assert "Quality: best-gpu" in res.output
+
+    # 7) Explicit negative flags overwrite --best-gpu defaults regardless of flag order
+    res = runner.invoke(
+        app,
+        [
+            "--db",
+            str(db_path),
+            "scan",
+            str(img_dir),
+            "--no-exhaustive",
+            "--best-gpu",
+            "--no-dl-recall",
+            "--no-allow-rotation",
+        ],
+        env=wide,
+    )
+    assert res.exit_code == 0, res.output
+    assert captured[-1]["dl_mode"] == DLMode.ALWAYS
+    assert captured[-1]["dl_recall"] is False
+    assert captured[-1]["dl_model"] == BEST_GPU_DINOV2_MODEL
+    assert captured[-1]["allow_rotation"] is False
+    assert captured[-1]["exhaustive"] is False
+
+    # 8) Contradictory explicit --dl off --dl-recall warns and keeps dl_recall=False
+    res = runner.invoke(
+        app,
+        ["--db", str(db_path), "scan", str(img_dir), "--best-gpu", "--dl", "off", "--dl-recall"],
+        env=wide,
+    )
+    assert res.exit_code == 0, res.output
+    assert "ignoring --dl-recall" in res.output
+    assert captured[-1]["dl_mode"] == DLMode.OFF
+    assert captured[-1]["dl_recall"] is False
 
 
 def test_cli_models_command_recommended_full_and_search(monkeypatch) -> None:
@@ -1162,3 +1217,120 @@ def test_dl_embed_paths_batch_batches_and_caches(tmp_path: Path) -> None:
     res2 = emb.embed_paths_batch([files["orig"], files["edited"]], batch_size=2)
     assert len(res2) == 2
     assert batch_sizes == [2, 2]
+
+
+def test_pipeline_dl_recall_and_exhaustive_flags_are_independent(tmp_path: Path, monkeypatch) -> None:
+    """`dl_mode=ALWAYS` must NOT force global DL recall when `dl_recall=False`, and `exhaustive=False` must skip all-pairs."""
+    import numpy as np
+
+    import imgdedup.pipeline as pipe_mod
+    from imgdedup.models import VerificationResult
+    from imgdedup.verify_dl import DLEmbedder, DLFeatureBundle
+
+    img_dir = tmp_path / "distinct"
+    img_dir.mkdir()
+    # Create 4 visually distinct images (no perceptual hash collisions -> 0 perceptual candidates, 6 all-pairs)
+    for idx, seed in enumerate((11, 22, 33, 44)):
+        _make_rich_scene(seed=seed).save(img_dir / f"img_{idx}.png")
+
+    batch_calls: list[list[str]] = []
+    verify_calls: list[tuple[int, int]] = []
+
+    class _RecallStubEmbedder(DLEmbedder):
+        def _ensure_loaded(self) -> None:
+            self._initialized = True
+            self.backend_id = "stub:giant@cuda"
+            self.device_name = "Stub GPU"
+
+        def embed_paths_batch(self, paths, *, with_patches=False, batch_size=None):
+            self._ensure_loaded()
+            batch_calls.append([str(p) for p in paths])
+            # Return identical normalized vectors so find_dl_candidates would match ALL 6 pairs if called
+            vec = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+            return {str(p): DLFeatureBundle(global_emb=vec, patch_embs=None) for p in paths}
+
+        def verify_pair(self, rec_a, rec_b, cpu_result):
+            self._ensure_loaded()
+            verify_calls.append((int(rec_a.id), int(rec_b.id)))
+            return VerificationResult(
+                id_a=int(rec_a.id),
+                id_b=int(rec_b.id),
+                is_match=False,
+                ambiguous=False,
+                verification_path="dl_rejected",
+                details={"dl_global_cos": 0.2},
+            )
+
+    monkeypatch.setattr(pipe_mod, "dl_backend_status", lambda onnx_model=None, *, model_name="": (True, "stub:giant@cuda"))
+    monkeypatch.setattr(pipe_mod, "DLEmbedder", _RecallStubEmbedder)
+
+    db_path = tmp_path / "flags.db"
+    with DedupDB(db_path) as db:
+        # 1) dl_mode=ALWAYS + dl_recall=False + exhaustive=False -> NO global DL recall, NO all-pairs
+        s_off = run_scan(
+            [img_dir],
+            db,
+            dl_mode=DLMode.ALWAYS,
+            dl_recall=False,
+            exhaustive=False,
+        )
+        assert batch_calls == []
+        assert s_off.dl_recall_candidates == 0
+        assert s_off.candidate_pairs == 0
+
+        # 2) dl_mode=ALWAYS + dl_recall=False + exhaustive=True -> all 6 pairs checked, still NO global DL recall
+        s_exh = run_scan(
+            [img_dir],
+            db,
+            dl_mode=DLMode.ALWAYS,
+            dl_recall=False,
+            exhaustive=True,
+        )
+        assert batch_calls == []
+        assert s_exh.dl_recall_candidates == 0
+        assert s_exh.candidate_pairs == 6
+
+        # 3) dl_mode=ALWAYS + dl_recall=True + exhaustive=False -> global DL recall runs and produces all 6 DL candidates
+        s_rec = run_scan(
+            [img_dir],
+            db,
+            dl_mode=DLMode.ALWAYS,
+            dl_recall=True,
+            exhaustive=False,
+        )
+        assert len(batch_calls) == 1
+        assert s_rec.dl_recall_candidates == 6
+        assert s_rec.candidate_pairs == 6
+
+        # 4) dl_mode=ALWAYS + dl_recall=False STILL cross-checks moderate CPU matches in Stage 4 without global recall
+        from imgdedup.models import MatchType
+
+        batch_calls.clear()
+        verify_calls.clear()
+        monkeypatch.setattr(
+            pipe_mod,
+            "verify_pair_cpu",
+            lambda rec_a, rec_b, cand, **kw: VerificationResult(
+                id_a=int(rec_a.id),
+                id_b=int(rec_b.id),
+                is_match=True,
+                ambiguous=False,
+                match_type=MatchType.SIMILAR_VARIANT,
+                confidence=0.80,
+                verification_path="cpu_stub",
+                details={},
+            ),
+        )
+        s_mod = run_scan(
+            [img_dir],
+            db,
+            dl_mode=DLMode.ALWAYS,
+            dl_recall=False,
+            exhaustive=True,
+        )
+        assert batch_calls == []
+        assert s_mod.dl_recall_candidates == 0
+        assert len(verify_calls) == 6
+        assert s_mod.dl_escalated_pairs == 6
+        # Stub returned dl_global_cos=0.2 (< 0.65) -> ALWAYS mode pruned all weak CPU false positives
+        assert s_mod.total_groups == 0

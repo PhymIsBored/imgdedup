@@ -37,12 +37,22 @@
           blake3
         ];
 
+      ocrPythonDeps =
+        ps: with ps; [
+          onnxruntime
+          rapidocr
+          fasttext
+        ];
+
       dlPythonDeps =
         ps: with ps; [
           onnxruntime
           torch
           torchvision
           timm
+          safetensors
+          tokenizers
+          huggingface-hub
         ];
 
       devPythonDeps =
@@ -77,6 +87,7 @@
 
           mkImgdedup =
             {
+              withOCR ? false,
               withDL ? false,
               withCuda ? false,
               pySet ? py,
@@ -87,6 +98,8 @@
                   "imgdedup-dl-cuda"
                 else if withDL then
                   "imgdedup-dl"
+                else if withOCR then
+                  "imgdedup-ocr"
                 else
                   "imgdedup";
               version = "0.1.0";
@@ -108,6 +121,7 @@
 
               dependencies =
                 (basePythonDeps pySet)
+                ++ (if (withOCR || withDL || withCuda) then ocrPythonDeps pySet else [ ])
                 ++ (if (withDL || withCuda) then dlPythonDeps pySet else [ ]);
 
               makeWrapperArgs = nixpkgs.lib.optionals withCuda [
@@ -129,7 +143,8 @@
             };
         in
         {
-          default = mkImgdedup { withDL = false; };
+          default = mkImgdedup { };
+          ocr = mkImgdedup { withOCR = true; };
           dl = mkImgdedup { withDL = true; };
         }
         // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
@@ -148,8 +163,11 @@
           baseEnv = pkgs.python3.withPackages (
             ps: (basePythonDeps ps) ++ (devPythonDeps ps)
           );
+          ocrEnv = pkgs.python3.withPackages (
+            ps: (basePythonDeps ps) ++ (ocrPythonDeps ps) ++ (devPythonDeps ps)
+          );
           dlEnv = pkgs.python3.withPackages (
-            ps: (basePythonDeps ps) ++ (dlPythonDeps ps) ++ (devPythonDeps ps)
+            ps: (basePythonDeps ps) ++ (ocrPythonDeps ps) ++ (dlPythonDeps ps) ++ (devPythonDeps ps)
           );
           mkDevCli =
             env:
@@ -158,7 +176,7 @@
             '';
         in
         {
-          # Fast local CPU + CLI/TUI shell (no large PyTorch download)
+          # Fast local CPU + CLI/TUI shell (no large PyTorch/OCR download)
           default = pkgs.mkShell {
             packages = [
               baseEnv
@@ -168,11 +186,24 @@
             shellHook = ''
               export PYTHONPATH="$PWD/src''${PYTHONPATH:+:$PYTHONPATH}"
               echo "imgdedup devShell (CPU + TUI). Run: imgdedup -h"
-              echo "Tip: use 'nix develop .#dl' (CPU DL) or 'nix develop .#dl-cuda' (NVIDIA CUDA GPU)."
+              echo "Tip: use 'nix develop .#ocr' (CPU OCR), 'nix develop .#dl' (CPU DL+OCR), or 'nix develop .#dl-cuda' (NVIDIA CUDA GPU)."
             '';
           };
 
-          # Full CPU shell including PyTorch, timm (DINOv2), and ONNX Runtime
+          # Lightweight CPU-only OCR shell (RapidOCR + FastText, no PyTorch)
+          ocr = pkgs.mkShell {
+            packages = [
+              ocrEnv
+              (mkDevCli ocrEnv)
+              pkgs.chafa
+            ];
+            shellHook = ''
+              export PYTHONPATH="$PWD/src''${PYTHONPATH:+:$PYTHONPATH}"
+              echo "imgdedup devShell (CPU + OCR: RapidOCR/ONNX + FastText + TUI). Run: imgdedup -h"
+            '';
+          };
+
+          # Full CPU shell including PyTorch, timm (DINOv2), RapidOCR, FastText, and Hayai OCR deps
           dl = pkgs.mkShell {
             packages = [
               dlEnv
@@ -181,7 +212,7 @@
             ];
             shellHook = ''
               export PYTHONPATH="$PWD/src''${PYTHONPATH:+:$PYTHONPATH}"
-              echo "imgdedup devShell (CPU + Deep Learning: PyTorch/timm/ONNX + TUI). Run: imgdedup -h"
+              echo "imgdedup devShell (CPU + Deep Learning + OCR + TUI). Run: imgdedup -h"
             '';
           };
         }
@@ -189,7 +220,7 @@
           let
             cudaPy = mkCudaPython system;
             dlCudaEnv = cudaPy.withPackages (
-              ps: (basePythonDeps ps) ++ (dlPythonDeps ps) ++ (devPythonDeps ps)
+              ps: (basePythonDeps ps) ++ (ocrPythonDeps ps) ++ (dlPythonDeps ps) ++ (devPythonDeps ps)
             );
           in
           {
@@ -205,7 +236,7 @@
                 if [ -d /run/opengl-driver/lib ]; then
                   export LD_LIBRARY_PATH="/run/opengl-driver/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
                 fi
-                echo "imgdedup devShell (NVIDIA CUDA GPU + Deep Learning: PyTorch/timm/ONNX + TUI). Run: imgdedup -h"
+                echo "imgdedup devShell (NVIDIA CUDA GPU + Deep Learning + OCR + TUI). Run: imgdedup -h"
               '';
             };
           }

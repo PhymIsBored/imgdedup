@@ -32,13 +32,17 @@ from imgdedup.models import (
     ImageRecord,
     MatchPairRecord,
     MatchType,
+    OCRMode,
+    OCRResult,
     ReviewStatus,
     ScanProfile,
     ScanStats,
     VerificationResult,
 )
+from imgdedup.ocr import DEFAULT_OCR_MODEL, OCREngine, ocr_backend_status
+from imgdedup.policy import evaluate_language_policy, parse_prefer_langs
 from imgdedup.verify_cpu import verify_pair_cpu
-from imgdedup.verify_dl import DEFAULT_DINOV2_MODEL, DLEmbedder, dl_backend_status
+from imgdedup.verify_dl import DEFAULT_DINOV2_MODEL, DLEmbedder, _clear_cuda_cache, dl_backend_status
 
 ProgressCallback = Callable[[str, int, int], None]
 
@@ -197,6 +201,185 @@ def _cluster_pairs(
     return raw_groups
 
 
+def run_ocr_on_groups(
+    db: DedupDB,
+    *,
+    ocr_mode: OCRMode = OCRMode.AUTO,
+    ocr_model: str = DEFAULT_OCR_MODEL,
+    ocr_device: str | None = None,
+    group_ids: list[int] | None = None,
+    all_groups: bool = False,
+    force: bool = False,
+    strict_backend: bool = False,
+    progress: ProgressCallback | None = None,
+) -> tuple[str, int, int, int]:
+    """Run cached OCR on duplicate group members (never standalone images).
+
+    Returns `(backend_label, processed_count, cached_count, failed_count)`.
+    """
+    if ocr_mode == OCRMode.OFF and group_ids is None:
+        return "off", 0, 0, 0
+
+    def _report(stage: str, current: int, total: int) -> None:
+        if progress is not None:
+            progress(stage, current, total)
+
+    groups = db.get_groups()
+    if not groups:
+        return "off", 0, 0, 0
+
+    if group_ids is not None:
+        wanted = set(group_ids)
+        target_groups = [g for g in groups if g.group_id in wanted]
+    elif all_groups:
+        target_groups = groups
+    elif ocr_mode == OCRMode.ALWAYS:
+        # All non-exact groups (plus any group that has mixed types)
+        target_groups = [g for g in groups if g.primary_match_type != MatchType.EXACT]
+    else:
+        # AUTO: enrich edited_text groups (where translations/captions actually differ)
+        target_groups = [
+            g
+            for g in groups
+            if g.primary_match_type == MatchType.EDITED_TEXT
+            or any(p.match_type == MatchType.EDITED_TEXT for p in g.pairs)
+        ]
+
+    if not target_groups:
+        return "off", 0, 0, 0
+
+    req_dev = ocr_device or "auto"
+    avail, status_msg = ocr_backend_status(ocr_model, req_dev)
+    if not avail:
+        if strict_backend or ocr_mode == OCRMode.ALWAYS:
+            raise RuntimeError(status_msg)
+        return "off", 0, 0, 0
+
+    # Collect unique target ImageRecords across target groups
+    target_records: dict[int, ImageRecord] = {}
+    for g in target_groups:
+        for m in g.members:
+            if m.image.id is not None:
+                target_records[m.image.id] = m.image
+
+    if not target_records:
+        return "off", 0, 0, 0
+
+    engine = OCREngine(model=ocr_model, device=req_dev)
+    try:
+        try:
+            engine.load()
+        except Exception as exc:
+            if strict_backend or ocr_mode == OCRMode.ALWAYS:
+                raise
+            return f"unavailable ({exc})", 0, 0, 0
+
+        backend_id = engine.backend_id
+        display_backend = engine.display_backend or backend_id
+        cached_map = (
+            {}
+            if force
+            else db.get_ocr_results_for_ids(list(target_records.keys()), backend_id=backend_id)
+        )
+
+        # Deduplicate byte-identical copies by content_hash so identical files run OCR once
+        recs_to_run: list[ImageRecord] = []
+        hash_representatives: dict[str, ImageRecord] = {}
+        hash_clones: dict[str, list[ImageRecord]] = {}
+        cached_count = 0
+
+        for rec in sorted(target_records.values(), key=lambda r: r.path):
+            assert rec.id is not None
+            if rec.id in cached_map:
+                cached_count += 1
+                continue
+            ch = rec.content_hash
+            if ch:
+                if ch in hash_representatives:
+                    hash_clones.setdefault(ch, []).append(rec)
+                    continue
+                # Check if an already-cached record shares this content_hash
+                donor_cached = next(
+                    (
+                        cached_map[oid]
+                        for oid, orec in target_records.items()
+                        if oid in cached_map and orec.content_hash == ch
+                    ),
+                    None,
+                )
+                if donor_cached is not None:
+                    cloned = OCRResult(
+                        image_id=rec.id,
+                        backend_id=donor_cached.backend_id,
+                        detected_lang=donor_cached.detected_lang,
+                        lang_confidence=donor_cached.lang_confidence,
+                        is_textless=donor_cached.is_textless,
+                        full_text=donor_cached.full_text,
+                        boxes=list(donor_cached.boxes),
+                        lang_scores=dict(donor_cached.lang_scores),
+                        script_counts=dict(donor_cached.script_counts),
+                        text_box_count=donor_cached.text_box_count,
+                        char_count=donor_cached.char_count,
+                        word_count=donor_cached.word_count,
+                        updated_at=time.time(),
+                    )
+                    db.save_ocr_result(cloned, commit=False)
+                    cached_count += 1
+                    continue
+                hash_representatives[ch] = rec
+            recs_to_run.append(rec)
+
+        processed = 0
+        failed = 0
+        uncommitted = 0
+        total_work = len(recs_to_run)
+        _report(f"Running OCR ({ocr_model})", 0, total_work)
+
+        for idx, rec in enumerate(recs_to_run, start=1):
+            assert rec.id is not None
+            try:
+                res = engine.analyze_image(rec.path, image_id=rec.id)
+                db.save_ocr_result(res, commit=False)
+                processed += 1
+                uncommitted += 1
+
+                # Propagate identical result to byte-identical copies sharing content_hash
+                if rec.content_hash and rec.content_hash in hash_clones:
+                    for clone_rec in hash_clones[rec.content_hash]:
+                        assert clone_rec.id is not None
+                        cloned = OCRResult(
+                            image_id=clone_rec.id,
+                            backend_id=res.backend_id,
+                            detected_lang=res.detected_lang,
+                            lang_confidence=res.lang_confidence,
+                            is_textless=res.is_textless,
+                            full_text=res.full_text,
+                            boxes=list(res.boxes),
+                            lang_scores=dict(res.lang_scores),
+                            script_counts=dict(res.script_counts),
+                            text_box_count=res.text_box_count,
+                            char_count=res.char_count,
+                            word_count=res.word_count,
+                            updated_at=res.updated_at,
+                        )
+                        db.save_ocr_result(cloned, commit=False)
+                        uncommitted += 1
+            except Exception:
+                failed += 1
+
+            if uncommitted >= 16:
+                db.commit()
+                uncommitted = 0
+            _report(f"Running OCR ({ocr_model})", idx, total_work)
+
+        if uncommitted > 0:
+            db.commit()
+        db.set_meta("last_ocr_backend", display_backend)
+        return display_backend, processed, cached_count, failed
+    finally:
+        engine.unload()
+
+
 def run_scan(
     roots: list[Path],
     db: DedupDB,
@@ -210,6 +393,12 @@ def run_scan(
     dl_model: str = DEFAULT_DINOV2_MODEL,
     dl_device: str | None = None,
     onnx_model: Path | None = None,
+    ocr_mode: OCRMode = OCRMode.AUTO,
+    ocr_model: str = DEFAULT_OCR_MODEL,
+    ocr_device: str | None = None,
+    prefer_langs: list[str] | None = None,
+    min_lang_confidence: float = 0.75,
+    drop_textless: bool = False,
     allow_rotation: bool = False,
     exhaustive: bool = False,
     workers: int | None = None,
@@ -400,7 +589,7 @@ def run_scan(
         else:
             stats.dl_backend_used = "unavailable (install dl extra / nix develop .#dl)"
 
-    if embedder is not None and (dl_mode == DLMode.ALWAYS or dl_recall) and len(canonical_records) >= 2:
+    if embedder is not None and dl_recall and len(canonical_records) >= 2:
         # Ensure embedder is loaded so backend_id is resolved for cache key;
         # degrade gracefully to CPU if model weights cannot be loaded (e.g. offline).
         try:
@@ -409,7 +598,7 @@ def run_scan(
             stats.dl_backend_used = f"fallback_cpu ({exc})"
             embedder = None
 
-    if embedder is not None and (dl_mode == DLMode.ALWAYS or dl_recall) and len(canonical_records) >= 2:
+    if embedder is not None and dl_recall and len(canonical_records) >= 2:
         model_key = embedder.backend_id
         stats.dl_backend_used = embedder.display_backend
 
@@ -564,6 +753,11 @@ def run_scan(
         if embedder._load_error is None and embedder.display_backend:
             stats.dl_backend_used = embedder.display_backend
 
+    # Release Stage 4 DL model VRAM before clustering / optional Stage 6 GPU OCR
+    if embedder is not None:
+        embedder = None
+        _clear_cuda_cache()
+
     # ------------------------------------------------------------------
     # 5. Stage 5: Cluster into Duplicate Groups & Save to SQLite
     # ------------------------------------------------------------------
@@ -574,6 +768,51 @@ def run_scan(
     db.set_meta("last_scan_roots", json.dumps([str(r.expanduser().resolve()) for r in roots]))
     db.set_meta("last_scan_time", str(time.time()))
     db.set_meta("last_dl_backend", stats.dl_backend_used)
+
+    # ------------------------------------------------------------------
+    # 6. Stage 6: Lazy OCR on Duplicate Groups (never standalone images)
+    # ------------------------------------------------------------------
+    eff_prefer_langs = parse_prefer_langs(prefer_langs) if prefer_langs else None
+    eff_ocr_mode = ocr_mode
+    if eff_prefer_langs and eff_ocr_mode == OCRMode.OFF:
+        # Passing --prefer-lang implies running OCR on non-exact duplicate groups
+        eff_ocr_mode = OCRMode.ALWAYS
+
+    if eff_ocr_mode != OCRMode.OFF and groups:
+        eff_ocr_dev = ocr_device if ocr_device is not None else (dl_device or "auto")
+        ocr_backend, ocr_proc, ocr_cached, ocr_fail = run_ocr_on_groups(
+            db,
+            ocr_mode=eff_ocr_mode,
+            ocr_model=ocr_model,
+            ocr_device=eff_ocr_dev,
+            strict_backend=bool(eff_prefer_langs),
+            progress=progress,
+        )
+        stats.ocr_backend_used = ocr_backend
+        stats.ocr_images_processed = ocr_proc
+        stats.ocr_images_cached = ocr_cached
+        stats.ocr_images_failed = ocr_fail
+
+    # ------------------------------------------------------------------
+    # 7. Stage 7: Optional Language-Preference Auto-Flagging
+    # ------------------------------------------------------------------
+    if eff_prefer_langs and groups:
+        hydrated_groups = db.get_groups()
+        policy_eval = evaluate_language_policy(
+            hydrated_groups,
+            prefer_langs=eff_prefer_langs,
+            min_confidence=min_lang_confidence,
+            drop_textless=drop_textless,
+            allow_rotation=allow_rotation,
+        )
+        raw_decisions = [
+            (d.image_id, d.status, d.note) for d in policy_eval.all_decisions
+        ]
+        kept_n, del_n = db.apply_flag_decisions(raw_decisions)
+        stats.auto_flagged_keep = kept_n
+        stats.auto_flagged_delete = del_n
+        stats.auto_flagged_groups = policy_eval.groups_with_flags
+        stats.auto_skipped_ambiguous_groups = policy_eval.groups_skipped
 
     stats.total_groups = len(groups)
     stats.elapsed_seconds = round(time.perf_counter() - t0, 3)

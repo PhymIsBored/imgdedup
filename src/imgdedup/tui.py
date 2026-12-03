@@ -20,6 +20,13 @@ from textual.worker import get_current_worker
 from imgdedup.db import DedupDB
 from imgdedup.io_utils import format_bytes, is_supported_image, sanitize_for_terminal
 from imgdedup.models import DuplicateGroup, GroupMember, MatchType, ReviewStatus
+from imgdedup.ocr import (
+    BEST_GPU_OCR_MODEL,
+    DEFAULT_OCR_MODEL,
+    has_hayai_deps,
+    has_rapidocr,
+)
+from imgdedup.pipeline import run_ocr_on_groups
 from imgdedup.preview import (
     DEFAULT_DIFF_MAX_DIM,
     DEFAULT_HALFBLOCK_MAX_DIM,
@@ -150,6 +157,7 @@ class ReviewApp(App[None]):
         Binding("a", "flag_keep_current", "Keep Cur / Del Rest"),
         Binding("s", "pin_left", "Pin Left"),
         Binding("e", "flag_exact", "Auto-Exact"),
+        Binding("t", "ocr_group", "OCR Grp"),
         Binding("x", "dismiss_group", "Dismiss Grp"),
         Binding("v", "cycle_preview", "View Mode"),
         Binding("r", "cycle_protocol", "Renderer"),
@@ -228,6 +236,7 @@ class ReviewApp(App[None]):
         mtable = self.query_one("#members-table", DataTable)
         mtable.add_column("#", key="num")
         mtable.add_column("Flag", key="flag")
+        mtable.add_column("Lang", key="lang")
         mtable.add_column("File", key="file")
         mtable.add_column("Res", key="res")
         mtable.add_column("Size", key="size")
@@ -299,6 +308,19 @@ class ReviewApp(App[None]):
     def _member_flag_cell(m: GroupMember) -> Text:
         badge_str, badge_style = _STATUS_BADGES[m.status]
         return Text(badge_str, style=badge_style)
+
+    @staticmethod
+    def _member_lang_cell(m: GroupMember) -> Text:
+        if m.ocr is None:
+            return Text("-", style="dim")
+        badge = sanitize_for_terminal(m.ocr.short_badge)
+        if m.ocr.is_textless or m.ocr.detected_lang == "none":
+            return Text("TEXTLESS", style="bold cyan")
+        if m.ocr.detected_lang == "en":
+            return Text(badge, style="bold green")
+        if m.ocr.detected_lang in ("mixed", "unknown"):
+            return Text(badge, style="dim")
+        return Text(badge, style="yellow")
 
     def _member_file_cell(self, m: GroupMember) -> Text:
         fname = sanitize_for_terminal(Path(m.image.path).name)
@@ -428,6 +450,7 @@ class ReviewApp(App[None]):
                     mtable.add_row(
                         str(idx + 1),
                         self._member_flag_cell(m),
+                        self._member_lang_cell(m),
                         self._member_file_cell(m),
                         res,
                         size,
@@ -533,20 +556,26 @@ class ReviewApp(App[None]):
     ) -> str:
         left_name = sanitize_for_terminal(Path(ref.image.path).name)
         right_name = sanitize_for_terminal(Path(sel.image.path).name)
+        left_lang = (
+            f" [{sanitize_for_terminal(ref.ocr.short_badge)}]" if ref.ocr is not None else ""
+        )
+        right_lang = (
+            f" [{sanitize_for_terminal(sel.ocr.short_badge)}]" if sel.ocr is not None else ""
+        )
         safe_note = sanitize_for_terminal(align_note)
         pin_tag = " [PINNED]" if is_pinned else ""
         if mode == "diff":
             return (
-                f"[DIFF · {proto_tag}] Left: #{ref_num}{pin_tag} {left_name}  |  "
-                f"Right: Diff vs #{sel_num} {right_name} "
+                f"[DIFF · {proto_tag}] Left: #{ref_num}{pin_tag} {left_name}{left_lang}  |  "
+                f"Right: Diff vs #{sel_num} {right_name}{right_lang} "
                 f"(red=edited pixels, blue=caption/crop) [{safe_note}]"
             )
         if ref.image.id == sel.image.id:
-            return f"[SINGLE · {proto_tag}] #{ref_num}{pin_tag} {left_name}"
+            return f"[SINGLE · {proto_tag}] #{ref_num}{pin_tag} {left_name}{left_lang}"
         return (
-            f"[SIDE-BY-SIDE · {proto_tag}] Left: #{ref_num}{pin_tag} {left_name} "
+            f"[SIDE-BY-SIDE · {proto_tag}] Left: #{ref_num}{pin_tag} {left_name}{left_lang} "
             f"({ref.image.width}x{ref.image.height})  |  "
-            f"Right: #{sel_num} {right_name} ({sel.image.width}x{sel.image.height})"
+            f"Right: #{sel_num} {right_name}{right_lang} ({sel.image.width}x{sel.image.height})"
         )
 
     def _compute_preview_payload(
@@ -943,11 +972,40 @@ class ReviewApp(App[None]):
             bar_tag = " [caption-bar]" if m.image.has_caption_bar else ""
             safe_path = sanitize_for_terminal(m.image.path)
             safe_fmt = sanitize_for_terminal(m.image.img_format)
+            ocr_tag = f" [{sanitize_for_terminal(m.ocr.short_badge)}]" if m.ocr is not None else ""
             lines.append(
-                f"#{idx}{pin_tag} [{m.status.value.upper()}] {safe_path}\n"
+                f"#{idx}{pin_tag} [{m.status.value.upper()}]{ocr_tag} {safe_path}\n"
                 f"    {m.image.width}x{m.image.height} {safe_fmt} "
                 f"{format_bytes(m.image.file_size)} | profile={m.image.profile.value}{bar_tag}"
             )
+            if m.flag_note:
+                lines.append(f"    Flag note: {sanitize_for_terminal(m.flag_note)}")
+            if m.ocr is not None:
+                safe_backend = sanitize_for_terminal(m.ocr.backend_id)
+                if m.ocr.is_textless or m.ocr.detected_lang == "none":
+                    lines.append(
+                        f"    OCR: TEXTLESS (boxes={m.ocr.text_box_count}, backend={safe_backend})"
+                    )
+                else:
+                    scores_str = ", ".join(
+                        f"{sanitize_for_terminal(k)}:{v:.2f}"
+                        for k, v in sorted(m.ocr.lang_scores.items(), key=lambda kv: -kv[1])[:4]
+                    )
+                    score_part = f", scores=[{scores_str}]" if scores_str else ""
+                    lines.append(
+                        f"    OCR: {sanitize_for_terminal(m.ocr.short_badge)} "
+                        f"(boxes={m.ocr.text_box_count}, words={m.ocr.word_count}, "
+                        f"backend={safe_backend}{score_part})"
+                    )
+                    if m.ocr.full_text:
+                        snippet = sanitize_for_terminal(
+                            " ".join(m.ocr.full_text.splitlines())
+                        )
+                        if len(snippet) > 220:
+                            snippet = snippet[:217] + "..."
+                        lines.append(f"    Text: {snippet}")
+            else:
+                lines.append("    OCR: not scanned yet (press 't' to run OCR on this group)")
         lines.append("\nPairwise evidence:")
         for p in grp.pairs:
             safe_vp = sanitize_for_terminal(p.verification_path)
@@ -1264,6 +1322,7 @@ class ReviewApp(App[None]):
             for m in new_grp.members:
                 if m.image.id is not None:
                     mtable.update_cell(str(m.image.id), "flag", self._member_flag_cell(m))
+                    mtable.update_cell(str(m.image.id), "lang", self._member_lang_cell(m))
             self._update_status_bar()
             if self.active_preview == "details":
                 self._render_details_view(new_grp)
@@ -1345,6 +1404,71 @@ class ReviewApp(App[None]):
         else:
             self.notify(f"Group #{grp.group_id}: no exact byte-identical copies found.")
         self._refresh_after_flag()
+
+    def action_ocr_group(self) -> None:
+        """Run OCR on demand for all members of the active group."""
+        grp = self._current_group()
+        if grp is None:
+            return
+        if not has_rapidocr():
+            self.notify(
+                "OCR dependencies not installed (run inside nix develop .#ocr, .#dl, or .#dl-cuda).",
+                severity="warning",
+            )
+            return
+
+        from imgdedup.verify_dl import has_gpu_accelerator
+
+        ocr_model = (
+            BEST_GPU_OCR_MODEL
+            if (has_hayai_deps() and has_gpu_accelerator())
+            else DEFAULT_OCR_MODEL
+        )
+        self.notify(f"Running OCR ({_safe_notify(ocr_model)}) on Group #{grp.group_id}...")
+        self._ocr_group_worker(grp.group_id, ocr_model)
+
+    @work(thread=True, exclusive=True, group="ocr")
+    def _ocr_group_worker(self, group_id: int, ocr_model: str) -> None:
+        worker = get_current_worker()
+        if worker.is_cancelled or not self.is_running:
+            return
+        err: Exception | None = None
+        result_tuple: tuple[str, int, int, int] | None = None
+        try:
+            with DedupDB(self.db_path) as worker_db:
+                result_tuple = run_ocr_on_groups(
+                    worker_db,
+                    ocr_model=ocr_model,
+                    group_ids=[group_id],
+                    strict_backend=True,
+                )
+        except Exception as exc:
+            err = exc
+
+        if worker.is_cancelled or not self.is_running:
+            return
+        try:
+            self.call_from_thread(self._on_ocr_group_done, group_id, result_tuple, err)
+        except RuntimeError:
+            return
+
+    def _on_ocr_group_done(
+        self,
+        group_id: int,
+        result_tuple: tuple[str, int, int, int] | None,
+        err: Exception | None,
+    ) -> None:
+        if err is not None:
+            self.notify(f"OCR failed on Group #{group_id}: {_safe_notify(err)}", severity="error")
+            return
+        if result_tuple is not None:
+            backend, processed, cached, failed = result_tuple
+            self.notify(
+                f"OCR done on Group #{group_id} ({_safe_notify(backend)}): "
+                f"{processed} scanned, {cached} cached, {failed} failed."
+            )
+        self._refresh_after_flag()
+        self._render_preview(force=True)
 
     def action_dismiss_group(self) -> None:
         grp = self._current_group()
