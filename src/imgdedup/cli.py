@@ -89,10 +89,21 @@ class ReviewFilter(str, Enum):
     FLAGGED = "flagged"
 
 
+try:
+    # Keep runtime shell-completion hooks (_IMGDEDUP_COMPLETE=...) registered even though
+    # --install-completion / --show-completion are hidden via add_completion=False.
+    from typer._completion_classes import completion_init as _typer_completion_init
+
+    _typer_completion_init()
+except Exception:
+    pass
+
+
 app = typer.Typer(
     name="imgdedup",
     help="Multi-path duplicate & edited-text image detector (flag first, delete later).",
     no_args_is_help=True,
+    add_completion=False,
     rich_markup_mode="rich",
     context_settings={"help_option_names": ["-h", "--help"]},
 )

@@ -661,3 +661,57 @@ def test_tui_displays_ocr_badges_textless_and_details(tmp_path: Path) -> None:
             assert "auto:lang=en" in body_txt
 
     asyncio.run(_run_tui())
+
+
+def test_cli_hides_completion_flags_but_serves_shell_completions() -> None:
+    runner = CliRunner()
+
+    # --install-completion / --show-completion must not appear in --help and must be rejected
+    res_help = runner.invoke(app, ["--help"])
+    assert res_help.exit_code == 0, res_help.output
+    assert "--install-completion" not in res_help.output
+    assert "--show-completion" not in res_help.output
+
+    res_bad = runner.invoke(app, ["--install-completion"])
+    assert res_bad.exit_code != 0
+
+    # Runtime shell completion hooks must still work for bash, zsh, and fish
+    for sh in ("source_bash", "source_zsh", "source_fish"):
+        res_src = runner.invoke(app, [], env={"_IMGDEDUP_COMPLETE": sh})
+        assert res_src.exit_code == 0, f"{sh}: {res_src.output}"
+        assert "imgdedup" in res_src.output
+
+    res_bash = runner.invoke(
+        app,
+        [],
+        env={
+            "_IMGDEDUP_COMPLETE": "complete_bash",
+            "COMP_WORDS": "imgdedup sc",
+            "COMP_CWORD": "1",
+        },
+    )
+    assert res_bash.exit_code == 0
+    assert "scan" in res_bash.output
+
+    res_zsh = runner.invoke(
+        app,
+        [],
+        env={
+            "_IMGDEDUP_COMPLETE": "complete_zsh",
+            "_TYPER_COMPLETE_ARGS": "imgdedup sc",
+        },
+    )
+    assert res_zsh.exit_code == 0
+    assert "scan" in res_zsh.output
+
+    res_fish = runner.invoke(
+        app,
+        [],
+        env={
+            "_IMGDEDUP_COMPLETE": "complete_fish",
+            "_TYPER_COMPLETE_FISH_ACTION": "get-args",
+            "_TYPER_COMPLETE_ARGS": "imgdedup sc",
+        },
+    )
+    assert res_fish.exit_code == 0
+    assert "scan" in res_fish.output

@@ -15,6 +15,7 @@ from imgdedup.candidates import (
     CandidateThresholds,
     find_dl_candidates,
     find_perceptual_candidates,
+    prune_perceptual_candidates_with_dl,
 )
 from imgdedup.db import DedupDB
 from imgdedup.features import extract_features
@@ -41,7 +42,7 @@ from imgdedup.models import (
 )
 from imgdedup.ocr import DEFAULT_OCR_MODEL, OCREngine, ocr_backend_status
 from imgdedup.policy import evaluate_language_policy, parse_prefer_langs
-from imgdedup.verify_cpu import verify_pair_cpu
+from imgdedup.verify_cpu import CPUVerifierCache, verify_pair_cpu
 from imgdedup.verify_dl import DEFAULT_DINOV2_MODEL, DLEmbedder, _clear_cuda_cache, dl_backend_status
 
 ProgressCallback = Callable[[str, int, int], None]
@@ -647,9 +648,24 @@ def run_scan(
             target_dim = max(dim_counts, key=lambda d: dim_counts[d])
             emb_ids = [i for i in emb_ids if int(cached_embs[i].size) == target_dim]
         if len(emb_ids) >= 2:
+            # Cross-prune weak perceptual-only hash collisions using the already-computed
+            # DL embeddings before adding top-K DL recall candidates.
+            prune_perceptual_candidates_with_dl(
+                cand_map,
+                cached_embs,
+                min_cosine=0.55,
+                keep_tight_hamming=6,
+            )
+
             emb_mat = np.stack([cached_embs[i] for i in emb_ids], axis=0)
             th = CandidateThresholds.for_profile(scan_profile)
-            dl_cands = find_dl_candidates(emb_ids, emb_mat, cosine_threshold=th.dl_cosine)
+            dl_cands = find_dl_candidates(
+                emb_ids,
+                emb_mat,
+                cosine_threshold=th.dl_cosine,
+                top_k=15,
+                high_sim_unlimited=0.92,
+            )
             for cand in dl_cands:
                 key = (min(cand.id_a, cand.id_b), max(cand.id_a, cand.id_b))
                 if key not in cand_map:
@@ -659,31 +675,18 @@ def run_scan(
                     cand_map[key].dl_similarity = cand.dl_similarity
                     cand_map[key].reasons.extend(cand.reasons)
 
-    all_candidates = list(cand_map.values())
+    # Sort by (id_a, id_b) for strong LRU image/keypoint cache locality and deterministic order
+    all_candidates = sorted(cand_map.values(), key=lambda c: (c.id_a, c.id_b))
     stats.candidate_pairs = len(all_candidates)
 
     # ------------------------------------------------------------------
-    # 3. Stage 3: Fast CPU Multi-Path Verification (Patches + RANSAC)
+    # 3. Stage 3: Fast Multi-Threaded CPU Verification (Patches + RANSAC)
     # ------------------------------------------------------------------
     ambiguous_results: list[tuple[CandidatePair, VerificationResult]] = []
     cpu_moderate_matches: list[tuple[CandidatePair, VerificationResult]] = []
-    img_cache: dict[int, np.ndarray] = {}
+    vcache = CPUVerifierCache(max_images=512, max_keypoints=1024)
 
-    _report("Verifying candidates (CPU)", 0, len(all_candidates))
-    for idx, cand in enumerate(all_candidates, start=1):
-        rec_a = records_by_id.get(cand.id_a)
-        rec_b = records_by_id.get(cand.id_b)
-        if rec_a is None or rec_b is None:
-            continue
-
-        res = verify_pair_cpu(
-            rec_a,
-            rec_b,
-            cand,
-            scan_profile=scan_profile,
-            allow_rotation=allow_rotation,
-            image_cache=img_cache,
-        )
+    def _consume_cpu_result(cand: CandidatePair, res: VerificationResult) -> None:
         if res.is_match and res.match_type is not None:
             key = (min(res.id_a, res.id_b), max(res.id_a, res.id_b))
             verified_pairs[key] = MatchPairRecord(
@@ -701,7 +704,67 @@ def run_scan(
         elif res.ambiguous:
             ambiguous_results.append((cand, res))
 
-        _report("Verifying candidates (CPU)", idx, len(all_candidates))
+    total_cands = len(all_candidates)
+    report_stride = 1 if total_cands <= 200 else min(16, max(1, total_cands // 200))
+    _report("Verifying candidates (CPU)", 0, total_cands)
+
+    try:
+        if max_workers <= 1 or total_cands < 16:
+            for idx, cand in enumerate(all_candidates, start=1):
+                rec_a = records_by_id.get(cand.id_a)
+                rec_b = records_by_id.get(cand.id_b)
+                if rec_a is None or rec_b is None:
+                    continue
+                res = verify_pair_cpu(
+                    rec_a,
+                    rec_b,
+                    cand,
+                    scan_profile=scan_profile,
+                    allow_rotation=allow_rotation,
+                    verifier_cache=vcache,
+                )
+                _consume_cpu_result(cand, res)
+                if idx % report_stride == 0 or idx == total_cands:
+                    _report("Verifying candidates (CPU)", idx, total_cands)
+        else:
+            # Bounded chunk submission preserves cache locality on id_a and caps queued futures
+            chunk_sz = max(64, max_workers * 16)
+            done = 0
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                for start in range(0, total_cands, chunk_sz):
+                    chunk = all_candidates[start : start + chunk_sz]
+                    fut_map = {}
+                    for cand in chunk:
+                        rec_a = records_by_id.get(cand.id_a)
+                        rec_b = records_by_id.get(cand.id_b)
+                        if rec_a is None or rec_b is None:
+                            done += 1
+                            continue
+                        fut = pool.submit(
+                            verify_pair_cpu,
+                            rec_a,
+                            rec_b,
+                            cand,
+                            scan_profile=scan_profile,
+                            allow_rotation=allow_rotation,
+                            verifier_cache=vcache,
+                        )
+                        fut_map[fut] = cand
+
+                    for fut in as_completed(fut_map):
+                        cand = fut_map[fut]
+                        res = fut.result()
+                        _consume_cpu_result(cand, res)
+                        done += 1
+                        if done % report_stride == 0 or done == total_cands:
+                            _report("Verifying candidates (CPU)", done, total_cands)
+            if done < total_cands:
+                _report("Verifying candidates (CPU)", total_cands, total_cands)
+    finally:
+        vcache.clear()
+
+    ambiguous_results.sort(key=lambda item: (item[0].id_a, item[0].id_b))
+    cpu_moderate_matches.sort(key=lambda item: (item[0].id_a, item[0].id_b))
 
     # ------------------------------------------------------------------
     # 4. Stage 4: Adaptive Deep-Learning Escalation

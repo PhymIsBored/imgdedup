@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import math
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import cv2
@@ -18,6 +21,105 @@ from imgdedup.models import (
     ScanProfile,
     VerificationResult,
 )
+
+
+def _extract_keypoints(
+    gray: np.ndarray,
+    detector_name: str,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Extract keypoints + descriptors with a fresh local OpenCV detector (thread-safe)."""
+    if detector_name == "sift":
+        det = cv2.SIFT_create(nfeatures=750)
+    elif detector_name == "akaze":
+        det = cv2.AKAZE_create()
+    else:
+        det = cv2.ORB_create(nfeatures=1000, scaleFactor=1.2, nlevels=8)
+
+    kps, des = det.detectAndCompute(gray, None)
+    if not kps or des is None:
+        empty_pts = np.empty((0, 2), dtype=np.float32)
+        empty_pts.setflags(write=False)
+        return empty_pts, None
+
+    pts = np.array([kp.pt for kp in kps], dtype=np.float32)
+    pts.setflags(write=False)
+    des = np.ascontiguousarray(des)
+    des.setflags(write=False)
+    return pts, des
+
+
+class CPUVerifierCache:
+    """Thread-safe bounded LRU cache for decoded RGB/gray images and local keypoints."""
+
+    def __init__(self, *, max_images: int = 512, max_keypoints: int = 1024) -> None:
+        self._max_images = max(16, int(max_images))
+        self._max_keypoints = max(32, int(max_keypoints))
+        self._lock = threading.Lock()
+        self._images: OrderedDict[int, tuple[np.ndarray, np.ndarray]] = OrderedDict()
+        self._keypoints: OrderedDict[tuple[int, str], tuple[np.ndarray, np.ndarray | None]] = OrderedDict()
+
+    def get_image(
+        self,
+        image_id: int,
+        path: str | Path,
+        *,
+        max_dim: int = 640,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        with self._lock:
+            cached = self._images.get(image_id)
+            if cached is not None:
+                self._images.move_to_end(image_id)
+                return cached
+
+        # Decode and convert outside the lock so worker threads run in parallel
+        rgb, _, _, _ = load_image_rgb(path, max_dim=max_dim)
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        rgb = np.ascontiguousarray(rgb)
+        gray = np.ascontiguousarray(gray)
+        rgb.setflags(write=False)
+        gray.setflags(write=False)
+        entry = (rgb, gray)
+
+        with self._lock:
+            existing = self._images.get(image_id)
+            if existing is not None:
+                self._images.move_to_end(image_id)
+                return existing
+            self._images[image_id] = entry
+            while len(self._images) > self._max_images:
+                self._images.popitem(last=False)
+        return entry
+
+    def get_keypoints(
+        self,
+        image_id: int,
+        gray: np.ndarray,
+        detector_name: str,
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        key = (image_id, detector_name)
+        with self._lock:
+            cached = self._keypoints.get(key)
+            if cached is not None:
+                self._keypoints.move_to_end(key)
+                return cached
+
+        # Run OpenCV detector outside the lock (GIL-released C++ work)
+        entry = _extract_keypoints(gray, detector_name)
+
+        with self._lock:
+            existing = self._keypoints.get(key)
+            if existing is not None:
+                self._keypoints.move_to_end(key)
+                return existing
+            self._keypoints[key] = entry
+            while len(self._keypoints) > self._max_keypoints:
+                self._keypoints.popitem(last=False)
+        return entry
+
+    def clear(self) -> None:
+        with self._lock:
+            self._images.clear()
+            self._keypoints.clear()
 
 
 @dataclass(slots=True)
@@ -265,6 +367,7 @@ class RansacAlignment:
     matrix: np.ndarray | None = None
     warped_b: np.ndarray | None = None
     valid_mask: np.ndarray | None = None
+    min_keypoints: int = 0
 
 
 def _run_detector_ransac(
@@ -274,25 +377,34 @@ def _run_detector_ransac(
     *,
     detector_name: str,
     allow_rotation: bool = False,
+    id_a: int | None = None,
+    id_b: int | None = None,
+    verifier_cache: CPUVerifierCache | None = None,
 ) -> RansacAlignment:
     ha, wa = gray_a.shape[:2]
     hb, wb = gray_b.shape[:2]
 
     if detector_name == "sift":
-        det = cv2.SIFT_create(nfeatures=1200)
         norm = cv2.NORM_L2
         ratio = 0.75
     elif detector_name == "akaze":
-        det = cv2.AKAZE_create()
         norm = cv2.NORM_HAMMING
         ratio = 0.78
     else:
-        det = cv2.ORB_create(nfeatures=1400, scaleFactor=1.2, nlevels=8)
         norm = cv2.NORM_HAMMING
         ratio = 0.76
 
-    kp_a, des_a = det.detectAndCompute(gray_a, None)
-    kp_b, des_b = det.detectAndCompute(gray_b, None)
+    if verifier_cache is not None and id_a is not None:
+        pts_a_all, des_a = verifier_cache.get_keypoints(id_a, gray_a, detector_name)
+    else:
+        pts_a_all, des_a = _extract_keypoints(gray_a, detector_name)
+
+    if verifier_cache is not None and id_b is not None:
+        pts_b_all, des_b = verifier_cache.get_keypoints(id_b, gray_b, detector_name)
+    else:
+        pts_b_all, des_b = _extract_keypoints(gray_b, detector_name)
+
+    min_kps = min(int(pts_a_all.shape[0]), int(pts_b_all.shape[0]))
 
     empty = RansacAlignment(
         success=False,
@@ -308,30 +420,34 @@ def _run_detector_ransac(
         unmapped_bottom_a=0.0,
         unmapped_top_b=0.0,
         unmapped_bottom_b=0.0,
+        min_keypoints=min_kps,
     )
 
-    if des_a is None or des_b is None or len(kp_a) < 12 or len(kp_b) < 12:
+    if des_a is None or des_b is None or min_kps < 12:
         return empty
 
     matcher = cv2.BFMatcher(norm, crossCheck=False)
     knn = matcher.knnMatch(des_b, des_a, k=2)
 
-    good = []
+    q_indices: list[int] = []
+    t_indices: list[int] = []
     used_train: set[int] = set()
     for pair in knn:
         if len(pair) < 2:
             continue
         m, n = pair
         if m.distance < ratio * n.distance and m.trainIdx not in used_train:
-            good.append(m)
+            q_indices.append(m.queryIdx)
+            t_indices.append(m.trainIdx)
             used_train.add(m.trainIdx)
 
-    if len(good) < 10:
-        empty.total_matches = len(good)
+    n_good = len(q_indices)
+    if n_good < 10:
+        empty.total_matches = n_good
         return empty
 
-    pts_b = np.float32([kp_b[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
-    pts_a = np.float32([kp_a[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
+    pts_b = pts_b_all[q_indices].reshape(-1, 1, 2)
+    pts_a = pts_a_all[t_indices].reshape(-1, 1, 2)
 
     matrix, inlier_mask = cv2.estimateAffinePartial2D(
         pts_b,
@@ -342,14 +458,14 @@ def _run_detector_ransac(
         confidence=0.99,
     )
     if matrix is None or inlier_mask is None or not np.isfinite(matrix).all():
-        empty.total_matches = len(good)
+        empty.total_matches = n_good
         return empty
 
     mask_bool = inlier_mask.ravel().astype(bool)
     n_inliers = int(mask_bool.sum())
     if n_inliers < 10:
         empty.inliers = n_inliers
-        empty.total_matches = len(good)
+        empty.total_matches = n_good
         return empty
 
     # Extract similarity scale and rotation from 2x3 matrix [[a, -b, tx], [b, a, ty]]
@@ -360,12 +476,12 @@ def _run_detector_ransac(
 
     if not (0.22 <= scale <= 4.5):
         empty.inliers = n_inliers
-        empty.total_matches = len(good)
+        empty.total_matches = n_good
         empty.scale = scale
         return empty
     if not allow_rotation and abs(rotation_deg) > 10.0:
         empty.inliers = n_inliers
-        empty.total_matches = len(good)
+        empty.total_matches = n_good
         empty.scale = scale
         empty.rotation_deg = rotation_deg
         return empty
@@ -385,7 +501,7 @@ def _run_detector_ransac(
 
     if bbox_cov < 0.05:
         empty.inliers = n_inliers
-        empty.total_matches = len(good)
+        empty.total_matches = n_good
         empty.inlier_bbox_coverage = bbox_cov
         empty.scale = scale
         empty.rotation_deg = rotation_deg
@@ -455,7 +571,7 @@ def _run_detector_ransac(
         success=True,
         detector=detector_name,
         inliers=n_inliers,
-        total_matches=len(good),
+        total_matches=n_good,
         inlier_bbox_coverage=bbox_cov,
         scale=scale,
         rotation_deg=rotation_deg,
@@ -472,6 +588,7 @@ def _run_detector_ransac(
         matrix=matrix,
         warped_b=warped_b,
         valid_mask=valid_mask,
+        min_keypoints=min_kps,
     )
 
 
@@ -481,31 +598,75 @@ def align_pair_ransac(
     *,
     prefer_sift: bool = False,
     allow_rotation: bool = False,
+    allow_akaze_fallback: bool = True,
+    gray_a: np.ndarray | None = None,
+    gray_b: np.ndarray | None = None,
+    id_a: int | None = None,
+    id_b: int | None = None,
+    verifier_cache: CPUVerifierCache | None = None,
 ) -> RansacAlignment:
     """Align image B onto image A using adaptive keypoint matching + RANSAC."""
-    gray_a = cv2.cvtColor(rgb_a, cv2.COLOR_RGB2GRAY)
-    gray_b = cv2.cvtColor(rgb_b, cv2.COLOR_RGB2GRAY)
+    ga = gray_a if gray_a is not None else cv2.cvtColor(rgb_a, cv2.COLOR_RGB2GRAY)
+    gb = gray_b if gray_b is not None else cv2.cvtColor(rgb_b, cv2.COLOR_RGB2GRAY)
 
     if prefer_sift:
         res = _run_detector_ransac(
-            gray_a, gray_b, rgb_b, detector_name="sift", allow_rotation=allow_rotation
+            ga,
+            gb,
+            rgb_b,
+            detector_name="sift",
+            allow_rotation=allow_rotation,
+            id_a=id_a,
+            id_b=id_b,
+            verifier_cache=verifier_cache,
         )
         if res.success and res.inliers >= 14:
             return res
+        # Skip redundant AKAZE fallback on bulk weak candidates when SIFT already found
+        # plenty of keypoints on both images yet matched virtually nothing.
+        need_akaze = (
+            allow_akaze_fallback
+            or res.min_keypoints < 120
+            or res.total_matches >= 8
+            or res.inliers >= 6
+        )
+        if not need_akaze:
+            return res
         alt = _run_detector_ransac(
-            gray_a, gray_b, rgb_b, detector_name="akaze", allow_rotation=allow_rotation
+            ga,
+            gb,
+            rgb_b,
+            detector_name="akaze",
+            allow_rotation=allow_rotation,
+            id_a=id_a,
+            id_b=id_b,
+            verifier_cache=verifier_cache,
         )
         return alt if (alt.success and alt.inliers > res.inliers) else res
 
     res = _run_detector_ransac(
-        gray_a, gray_b, rgb_b, detector_name="orb", allow_rotation=allow_rotation
+        ga,
+        gb,
+        rgb_b,
+        detector_name="orb",
+        allow_rotation=allow_rotation,
+        id_a=id_a,
+        id_b=id_b,
+        verifier_cache=verifier_cache,
     )
     if res.success and res.inliers >= 22 and res.inlier_bbox_coverage >= 0.10:
         return res
 
     # Fallback to SIFT for harder edits / line-art / low-contrast pairs
     sift_res = _run_detector_ransac(
-        gray_a, gray_b, rgb_b, detector_name="sift", allow_rotation=allow_rotation
+        ga,
+        gb,
+        rgb_b,
+        detector_name="sift",
+        allow_rotation=allow_rotation,
+        id_a=id_a,
+        id_b=id_b,
+        verifier_cache=verifier_cache,
     )
     if sift_res.success and (not res.success or sift_res.inliers >= res.inliers):
         return sift_res
@@ -624,6 +785,7 @@ def verify_pair_cpu(
     scan_profile: ScanProfile = ScanProfile.AUTO,
     allow_rotation: bool = False,
     image_cache: dict[int, np.ndarray] | None = None,
+    verifier_cache: CPUVerifierCache | None = None,
 ) -> VerificationResult:
     """Verify a candidate image pair using multi-path CPU verification.
 
@@ -632,20 +794,23 @@ def verify_pair_cpu(
     """
     assert rec_a.id is not None and rec_b.id is not None
 
-    def _get_rgb(rec: ImageRecord) -> np.ndarray:
+    def _get_rgb_gray(rec: ImageRecord) -> tuple[np.ndarray, np.ndarray | None]:
+        assert rec.id is not None
+        if verifier_cache is not None:
+            return verifier_cache.get_image(rec.id, rec.path, max_dim=640)
         if image_cache is not None and rec.id in image_cache:
-            return image_cache[rec.id]
+            return image_cache[rec.id], None
         rgb, _, _, _ = load_image_rgb(rec.path, max_dim=640)
         if image_cache is not None:
-            # Keep memory bounded
+            # Keep memory bounded for legacy plain-dict callers
             if len(image_cache) > 256:
                 image_cache.clear()
             image_cache[rec.id] = rgb
-        return rgb
+        return rgb, None
 
     try:
-        rgb_a = _get_rgb(rec_a)
-        rgb_b = _get_rgb(rec_b)
+        rgb_a, gray_a = _get_rgb_gray(rec_a)
+        rgb_b, gray_b = _get_rgb_gray(rec_b)
     except Exception as exc:
         return VerificationResult(
             id_a=rec_a.id,
@@ -726,11 +891,22 @@ def verify_pair_cpu(
     # ------------------------------------------------------------------
     # Path B: Local Keypoint + RANSAC geometric alignment + patch check
     # ------------------------------------------------------------------
+    strong_candidate = (
+        (candidate.min_hamming is not None and candidate.min_hamming <= 8)
+        or (candidate.dl_similarity is not None and candidate.dl_similarity >= 0.84)
+        or candidate.source == "exhaustive"
+    )
     ransac = align_pair_ransac(
         rgb_a,
         rgb_b,
         prefer_sift=is_manga or has_bar_either,
         allow_rotation=allow_rotation,
+        allow_akaze_fallback=strong_candidate,
+        gray_a=gray_a,
+        gray_b=gray_b,
+        id_a=rec_a.id,
+        id_b=rec_b.id,
+        verifier_cache=verifier_cache,
     )
 
     if (
@@ -876,7 +1052,10 @@ def verify_pair_cpu(
             borderline_direct = True
     elif (
         (
-            candidate.source == "dl_embedding"
+            (
+                candidate.source == "dl_embedding"
+                and (candidate.dl_similarity is None or candidate.dl_similarity >= 0.84)
+            )
             or (candidate.min_hamming is not None and candidate.min_hamming <= 7)
         )
         and rec_a.entropy >= 1.0

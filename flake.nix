@@ -116,6 +116,8 @@
 
               build-system = [ pySet.setuptools ];
 
+              nativeBuildInputs = [ pkgs.installShellFiles ];
+
               # nixpkgs ships opencv4 without PyPI's opencv-python-headless dist-info name
               pythonRemoveDeps = [ "opencv-python-headless" ];
 
@@ -130,6 +132,24 @@
                 ":"
                 "/run/opengl-driver/lib"
               ];
+
+              postInstall = ''
+                export PYTHONPATH="$out/${pySet.python.sitePackages}''${PYTHONPATH:+:$PYTHONPATH}"
+                _bash_comp="$(_IMGDEDUP_COMPLETE=source_bash "$out/bin/imgdedup" | sed '/./,$!d')"
+                _fish_comp="$(_IMGDEDUP_COMPLETE=source_fish "$out/bin/imgdedup" | sed '/./,$!d')"
+                _zsh_comp="$(
+                  _IMGDEDUP_COMPLETE=source_zsh "$out/bin/imgdedup" \
+                    | sed '/./,$!d' \
+                    | sed 's/^compdef _imgdedup_completion imgdedup$/if [ "$funcstack[1]" = "_imgdedup" ]; then\n  _imgdedup_completion "$@"\nelse\n  compdef _imgdedup_completion imgdedup\nfi/'
+                )"
+                test -n "$_bash_comp"
+                test -n "$_fish_comp"
+                test -n "$_zsh_comp"
+                installShellCompletion --cmd imgdedup \
+                  --bash <(printf '%s\n' "$_bash_comp") \
+                  --fish <(printf '%s\n' "$_fish_comp") \
+                  --zsh <(printf '%s\n' "$_zsh_comp")
+              '';
 
               nativeCheckInputs = devPythonDeps pySet;
               checkPhase = ''
