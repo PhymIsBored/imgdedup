@@ -798,11 +798,14 @@ def test_download_verified_file_mirror_fallback_sha256_and_atomic(
     assert list(target_bad.parent.glob("*.part")) == []
 
 
-def test_all_curated_rapidocr_params_resolve_valid_urls() -> None:
+def test_all_curated_rapidocr_params_resolve_valid_urls(tmp_path: Path, monkeypatch) -> None:
     from imgdedup.ocr import CURATED_OCR_MODELS, OCREngine, has_rapidocr
 
     if not has_rapidocr():
         pytest.skip("rapidocr not installed in this environment")
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / ".cache"))
 
     from rapidocr.inference_engine.base import FileInfo, InferSession
     from rapidocr.utils.typings import TaskType

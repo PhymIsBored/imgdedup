@@ -134,6 +134,8 @@
               ];
 
               postInstall = ''
+                export HOME="$TMPDIR"
+                export XDG_CACHE_HOME="$TMPDIR/.cache"
                 export PYTHONPATH="$out/${pySet.python.sitePackages}''${PYTHONPATH:+:$PYTHONPATH}"
                 _bash_comp="$(_IMGDEDUP_COMPLETE=source_bash "$out/bin/imgdedup" | sed '/./,$!d')"
                 _fish_comp="$(_IMGDEDUP_COMPLETE=source_fish "$out/bin/imgdedup" | sed '/./,$!d')"
@@ -153,6 +155,8 @@
 
               nativeCheckInputs = devPythonDeps pySet;
               checkPhase = ''
+                export HOME="$TMPDIR"
+                export XDG_CACHE_HOME="$TMPDIR/.cache"
                 pytest -q
               '';
 
