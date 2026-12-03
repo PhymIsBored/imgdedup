@@ -982,6 +982,7 @@ def test_cli_scan_quality_presets_and_overrides(tmp_path: Path, monkeypatch) -> 
 
     # 6) --best-gpu with CUDA GPU active uses BEST_GPU_DINOV2_MODEL and forwards --dl-device
     monkeypatch.setattr(cli_mod, "has_gpu_accelerator", lambda: True)
+    monkeypatch.setattr(cli_mod, "check_dl_device_available", lambda _dev: (True, ""))
     res = runner.invoke(
         app,
         ["--db", str(db_path), "scan", str(img_dir), "--quality", "best-gpu", "--dl-device", "cuda"],
