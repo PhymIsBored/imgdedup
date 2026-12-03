@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import os
 import re
 import time
 import urllib.request
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -24,6 +26,200 @@ _FASTTEXT_LID_URL = (
     "https://dl.fbaipublicfiles.com/fasttext/supervised-models/lid.176.ftz"
 )
 _FASTTEXT_LID_FILENAME = "lid.176.ftz"
+
+# Bit-for-bit SHA-256-verified HuggingFace mirrors for RapidOCR's core PP-OCRv5 ONNX files.
+# RapidOCR's default_models.yaml only lists www.modelscope.cn with zero retries; preferring
+# verified HF mirrors with automatic fallback + retries avoids transient ModelScope failures.
+_RAPIDOCR_HF_MIRRORS: dict[tuple[str, str], str] = {
+    (
+        "ch_PP-OCRv5_det_mobile.onnx",
+        "4d97c44a20d30a81aad087d6a396b08f786c4635742afc391f6621f5c6ae78ae",
+    ): "https://huggingface.co/breezedeus/cnstd-ppocr-ch_PP-OCRv5_det/resolve/main/ch_PP-OCRv5_det_infer.onnx",
+    (
+        "ch_PP-OCRv5_det_server.onnx",
+        "0f8846b1d4bba223a2a2f9d9b44022fbc22cc019051a602b41a7fda9667e4cad",
+    ): "https://huggingface.co/breezedeus/cnstd-ppocr-ch_PP-OCRv5_det_server/resolve/main/ch_PP-OCRv5_det_server_infer.onnx",
+    (
+        "ch_PP-OCRv5_rec_mobile.onnx",
+        "5825fc7ebf84ae7a412be049820b4d86d77620f204a041697b0494669b1742c5",
+    ): "https://huggingface.co/breezedeus/cnocr-ppocr-ch_PP-OCRv5/resolve/main/ch_PP-OCRv5_rec_infer.onnx",
+    (
+        "ch_PP-OCRv5_rec_server.onnx",
+        "e09385400eaaaef34ceff54aeb7c4f0f1fe014c27fa8b9905d4709b65746562a",
+    ): "https://huggingface.co/breezedeus/cnocr-ppocr-ch_PP-OCRv5_server/resolve/main/ch_PP-OCRv5_server_rec_infer.onnx",
+    (
+        "ch_ppocr_mobile_v2.0_cls_mobile.onnx",
+        "e47acedf663230f8863ff1ab0e64dd2d82b838fceb5957146dab185a89d6215c",
+    ): "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv1/ch_ppocr_mobile_v2.0_cls_infer.onnx",
+}
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _download_verified_file(
+    urls: Sequence[str],
+    target_path: Path,
+    *,
+    expected_sha256: str | None = None,
+    attempts_per_url: int = 3,
+    chunk_size: int = 256 * 1024,
+    connect_timeout: float = 15.0,
+    read_timeout: float = 60.0,
+) -> Path:
+    """Download a model file with mirror fallback, retries, SHA-256 verification, and atomic rename."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    expected_norm = expected_sha256.lower().strip() if expected_sha256 else None
+
+    if target_path.is_file():
+        if expected_norm is None or _sha256_file(target_path).lower() == expected_norm:
+            return target_path
+
+    try:
+        import requests  # type: ignore[import-not-found]
+    except ImportError:
+        requests = None
+
+    errors: list[str] = []
+    for url in urls:
+        for attempt in range(1, max(1, attempts_per_url) + 1):
+            tmp_path = (
+                target_path.parent
+                / f".{target_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.part"
+            )
+            try:
+                hasher = hashlib.sha256()
+                bytes_written = 0
+                expected_len: int | None = None
+
+                if requests is not None:
+                    with requests.get(
+                        url,
+                        stream=True,
+                        timeout=(connect_timeout, read_timeout),
+                        headers={"User-Agent": "imgdedup/0.1"},
+                    ) as resp:
+                        resp.raise_for_status()
+                        cl = resp.headers.get("Content-Length")
+                        if cl and cl.isdigit():
+                            expected_len = int(cl)
+                        with tmp_path.open("wb") as fh:
+                            for chunk in resp.iter_content(chunk_size=chunk_size):
+                                if not chunk:
+                                    continue
+                                fh.write(chunk)
+                                hasher.update(chunk)
+                                bytes_written += len(chunk)
+                else:
+                    req = urllib.request.Request(url, headers={"User-Agent": "imgdedup/0.1"})
+                    with urllib.request.urlopen(req, timeout=read_timeout) as resp:
+                        cl = resp.headers.get("Content-Length")
+                        if cl and cl.isdigit():
+                            expected_len = int(cl)
+                        with tmp_path.open("wb") as fh:
+                            while True:
+                                chunk = resp.read(chunk_size)
+                                if not chunk:
+                                    break
+                                fh.write(chunk)
+                                hasher.update(chunk)
+                                bytes_written += len(chunk)
+
+                if bytes_written <= 0:
+                    raise OSError("Empty response body")
+                if expected_len is not None and bytes_written != expected_len:
+                    raise OSError(
+                        f"Incomplete download ({bytes_written} of {expected_len} bytes)"
+                    )
+                digest = hasher.hexdigest().lower()
+                if expected_norm is not None and digest != expected_norm:
+                    raise ValueError(
+                        f"SHA-256 mismatch for {target_path.name}: got {digest}, expected {expected_norm}"
+                    )
+
+                os.replace(tmp_path, target_path)
+                return target_path
+            except Exception as exc:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                errors.append(f"{url} (attempt {attempt}/{attempts_per_url}): {exc}")
+                if attempt < attempts_per_url:
+                    time.sleep(min(4.0, 0.8 * (2 ** (attempt - 1))))
+
+    raise RuntimeError(
+        f"Failed to download {target_path.name} after trying {len(urls)} source(s): "
+        + "; ".join(errors[-3:])
+    )
+
+
+def _ensure_rapidocr_models(params: dict[str, Any]) -> None:
+    """Pre-download RapidOCR ONNX models using verified mirrors + retries before RapidOCR init."""
+    model_root = params.get("Global.model_root_dir")
+    if not model_root:
+        return
+    try:
+        from rapidocr.inference_engine.base import FileInfo, InferSession  # type: ignore[import-not-found]
+        from rapidocr.utils.typings import TaskType  # type: ignore[import-not-found]
+    except Exception:
+        return
+
+    root_dir = Path(str(model_root))
+    # RapidOCR._initialize unconditionally loads Det, Cls, and Rec sessions even when use_cls/use_rec=False
+    tasks: tuple[tuple[str, Any], ...] = (
+        ("Det", TaskType.DET),
+        ("Cls", TaskType.CLS),
+        ("Rec", TaskType.REC),
+    )
+
+    for prefix, task_type in tasks:
+        engine_type = params.get(f"{prefix}.engine_type")
+        ocr_version = params.get(f"{prefix}.ocr_version")
+        lang_type = params.get(f"{prefix}.lang_type")
+        model_type = params.get(f"{prefix}.model_type")
+        if None in (engine_type, ocr_version, lang_type, model_type):
+            continue
+        try:
+            info = InferSession.get_model_url(
+                FileInfo(
+                    engine_type=engine_type,
+                    ocr_version=ocr_version,
+                    task_type=task_type,
+                    lang_type=lang_type,
+                    model_type=model_type,
+                )
+            )
+        except Exception:
+            continue
+
+        upstream_url = str(info.get("model_dir") or "").strip()
+        expected_sha = str(info.get("SHA256") or "").strip().lower() or None
+        if not upstream_url:
+            continue
+        filename = Path(upstream_url).name
+        target_path = root_dir / filename
+
+        candidate_urls: list[str] = []
+        if expected_sha is not None:
+            hf_mirror = _RAPIDOCR_HF_MIRRORS.get((filename, expected_sha))
+            if hf_mirror:
+                candidate_urls.append(hf_mirror)
+        candidate_urls.append(upstream_url)
+
+        _download_verified_file(
+            candidate_urls,
+            target_path,
+            expected_sha256=expected_sha,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -852,7 +1048,7 @@ class OCREngine:
         return f"rapidocr:{self.model}@cpu"
 
     def _rapidocr_params(self, *, det_only: bool = False) -> dict[str, Any]:
-        from rapidocr import EngineType, LangDet, LangRec, ModelType, OCRVersion  # type: ignore[import-not-found]
+        from rapidocr import EngineType, LangCls, LangDet, LangRec, ModelType, OCRVersion  # type: ignore[import-not-found]
 
         model_dir = str(ocr_cache_dir() / "rapidocr")
         params: dict[str, Any] = {
@@ -862,6 +1058,10 @@ class OCREngine:
             "Global.use_cls": False,
             "Global.use_rec": not det_only,
             "Det.engine_type": EngineType.ONNXRUNTIME,
+            "Cls.engine_type": EngineType.ONNXRUNTIME,
+            "Cls.ocr_version": OCRVersion.PPOCRV4,
+            "Cls.lang_type": LangCls.CH,
+            "Cls.model_type": ModelType.MOBILE,
             "Rec.engine_type": EngineType.ONNXRUNTIME,
         }
 
@@ -876,7 +1076,7 @@ class OCREngine:
                     "Rec.model_type": ModelType.MOBILE,
                 }
             )
-        elif self.model in ("rapidocr-server", "hayai-v2.7"):
+        elif self.model == "rapidocr-server":
             params.update(
                 {
                     "Det.ocr_version": OCRVersion.PPOCRV5,
@@ -887,14 +1087,26 @@ class OCREngine:
                     "Rec.model_type": ModelType.SERVER,
                 }
             )
+        elif self.model == "hayai-v2.7":
+            # Hayai only uses RapidOCR's server text detector; keep unused Rec lightweight (mobile)
+            params.update(
+                {
+                    "Det.ocr_version": OCRVersion.PPOCRV5,
+                    "Det.lang_type": LangDet.CH,
+                    "Det.model_type": ModelType.SERVER,
+                    "Rec.ocr_version": OCRVersion.PPOCRV5,
+                    "Rec.lang_type": LangRec.CH,
+                    "Rec.model_type": ModelType.MOBILE,
+                }
+            )
         elif self.model == "rapidocr-v6-small":
             params.update(
                 {
                     "Det.ocr_version": OCRVersion.PPOCRV6,
-                    "Det.lang_type": LangDet.MULTI,
+                    "Det.lang_type": LangDet.CH,
                     "Det.model_type": ModelType.SMALL,
                     "Rec.ocr_version": OCRVersion.PPOCRV6,
-                    "Rec.lang_type": LangRec.MULTI,
+                    "Rec.lang_type": LangRec.CH,
                     "Rec.model_type": ModelType.SMALL,
                 }
             )
@@ -902,10 +1114,10 @@ class OCREngine:
             params.update(
                 {
                     "Det.ocr_version": OCRVersion.PPOCRV6,
-                    "Det.lang_type": LangDet.MULTI,
+                    "Det.lang_type": LangDet.CH,
                     "Det.model_type": ModelType.MEDIUM,
                     "Rec.ocr_version": OCRVersion.PPOCRV6,
-                    "Rec.lang_type": LangRec.MULTI,
+                    "Rec.lang_type": LangRec.CH,
                     "Rec.model_type": ModelType.MEDIUM,
                 }
             )
@@ -932,7 +1144,9 @@ class OCREngine:
             from rapidocr import RapidOCR  # type: ignore[import-not-found]
 
             is_hayai = self._info.backend == "hayai"
-            self._rapid = RapidOCR(params=self._rapidocr_params(det_only=is_hayai))
+            rapid_params = self._rapidocr_params(det_only=is_hayai)
+            _ensure_rapidocr_models(rapid_params)
+            self._rapid = RapidOCR(params=rapid_params)
 
             if is_hayai:
                 from imgdedup.hayai_ocr import HayaiOcrRecognizer

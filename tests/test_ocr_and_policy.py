@@ -715,3 +715,110 @@ def test_cli_hides_completion_flags_but_serves_shell_completions() -> None:
     )
     assert res_fish.exit_code == 0
     assert "scan" in res_fish.output
+
+
+def test_download_verified_file_mirror_fallback_sha256_and_atomic(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import hashlib
+    import imgdedup.ocr as ocr_mod
+
+    payload = b"valid-onnx-model-bytes-1234567890"
+    good_sha = hashlib.sha256(payload).hexdigest()
+    target = tmp_path / "models" / "det.onnx"
+
+    calls: list[str] = []
+
+    class _FakeResp:
+        def __init__(self, body: bytes, status_ok: bool = True) -> None:
+            self._body = body
+            self._ok = status_ok
+            self.headers = {"Content-Length": str(len(body))}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def raise_for_status(self):
+            if not self._ok:
+                raise OSError("502 Bad Gateway")
+
+        def iter_content(self, chunk_size: int = 8192):
+            for i in range(0, len(self._body), chunk_size):
+                yield self._body[i : i + chunk_size]
+
+    class _FakeRequests:
+        @staticmethod
+        def get(url: str, **kwargs):
+            calls.append(url)
+            if "bad-sha" in url:
+                return _FakeResp(b"corrupted-payload", status_ok=True)
+            if "fail-mirror" in url:
+                return _FakeResp(b"", status_ok=False)
+            return _FakeResp(payload, status_ok=True)
+
+    monkeypatch.setitem(__import__("sys").modules, "requests", _FakeRequests)
+    monkeypatch.setattr(ocr_mod.time, "sleep", lambda _s: None)
+
+    # Primary returns corrupt SHA, secondary fails HTTP, tertiary succeeds
+    out = ocr_mod._download_verified_file(
+        ["https://bad-sha.example/m.onnx", "https://fail-mirror.example/m.onnx", "https://good.example/m.onnx"],
+        target,
+        expected_sha256=good_sha,
+        attempts_per_url=2,
+    )
+    assert out == target
+    assert target.read_bytes() == payload
+    # No leftover .part files
+    assert list(target.parent.glob("*.part")) == []
+
+    # Second call with valid cached file must skip network completely
+    calls_before = len(calls)
+    out2 = ocr_mod._download_verified_file(
+        ["https://good.example/m.onnx"],
+        target,
+        expected_sha256=good_sha,
+        attempts_per_url=1,
+    )
+    assert out2 == target
+    assert len(calls) == calls_before
+
+    # All-failing sources raise RuntimeError and never create target or leave .part files
+    target_bad = tmp_path / "models" / "missing.onnx"
+    with pytest.raises(RuntimeError, match="Failed to download missing.onnx"):
+        ocr_mod._download_verified_file(
+            ["https://bad-sha.example/m.onnx"],
+            target_bad,
+            expected_sha256=good_sha,
+            attempts_per_url=1,
+        )
+    assert not target_bad.exists()
+    assert list(target_bad.parent.glob("*.part")) == []
+
+
+def test_all_curated_rapidocr_params_resolve_valid_urls() -> None:
+    from imgdedup.ocr import CURATED_OCR_MODELS, OCREngine, has_rapidocr
+
+    if not has_rapidocr():
+        pytest.skip("rapidocr not installed in this environment")
+
+    from rapidocr.inference_engine.base import FileInfo, InferSession
+    from rapidocr.utils.typings import TaskType
+
+    for info in CURATED_OCR_MODELS:
+        eng = OCREngine(model=info.name)
+        params = eng._rapidocr_params(det_only=(info.backend == "hayai"))
+        for prefix, task_type in (("Det", TaskType.DET), ("Cls", TaskType.CLS), ("Rec", TaskType.REC)):
+            res = InferSession.get_model_url(
+                FileInfo(
+                    engine_type=params[f"{prefix}.engine_type"],
+                    ocr_version=params[f"{prefix}.ocr_version"],
+                    task_type=task_type,
+                    lang_type=params[f"{prefix}.lang_type"],
+                    model_type=params[f"{prefix}.model_type"],
+                )
+            )
+            assert res.get("model_dir"), f"{info.name} {prefix} missing model_dir"
+            assert res.get("SHA256"), f"{info.name} {prefix} missing SHA256"

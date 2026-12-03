@@ -232,3 +232,136 @@ def test_cpu_verifier_cache_thread_safe_dedups_keypoint_extraction_and_parallel_
         g4 = [(g.primary_match_type, sorted(m.image.path for m in g.members)) for g in s4.get_groups()]
     assert g1 == g4
     assert len(g1) == 1
+
+
+def test_vectorized_compare_aligned_patches_matches_naive_reference() -> None:
+    import cv2
+    from imgdedup.verify_cpu import compare_aligned_patches
+
+    rng = np.random.default_rng(2026)
+    # Use non-multiple-of-12 dimensions to exercise uneven cell boundaries
+    h, w = 317, 251
+    img_a = rng.integers(0, 256, size=(h, w, 3), dtype=np.uint8)
+    # Create an edited/noisy copy with a flat region and a modified patch
+    img_b = img_a.copy()
+    img_a[:60, :80] = 245
+    img_b[:60, :80] = 245
+    img_b[100:160, 80:150] = rng.integers(0, 256, size=(60, 70, 3), dtype=np.uint8)
+    mask = np.ones((h, w), dtype=bool)
+    mask[:35, :] = False
+    mask[:, -25:] = False
+
+    def _naive_grid(a: np.ndarray, b: np.ndarray, m: np.ndarray | None, is_manga: bool):
+        ga = cv2.cvtColor(a, cv2.COLOR_RGB2GRAY).astype(np.float32)
+        gb = cv2.cvtColor(b, cv2.COLOR_RGB2GRAY).astype(np.float32)
+        mm = m if m is not None else np.ones(ga.shape, dtype=bool)
+        c1, c2 = (0.01 * 255.0) ** 2, (0.03 * 255.0) ** 2
+        ys = np.linspace(0, h, 13, dtype=int)
+        xs = np.linspace(0, w, 13, dtype=int)
+        match_th = 0.78 if is_manga else 0.82
+        n_valid = 0
+        sims, cols = [], []
+        for r in range(12):
+            y0, y1 = int(ys[r]), int(ys[r + 1])
+            for c in range(12):
+                x0, x1 = int(xs[c]), int(xs[c + 1])
+                pm = mm[y0:y1, x0:x1]
+                if float(pm.mean()) < 0.60:
+                    continue
+                n_valid += 1
+                pa, pb = ga[y0:y1, x0:x1][pm], gb[y0:y1, x0:x1][pm]
+                sa, sb = float(pa.std()), float(pb.std())
+                if max(sa, sb) < 9.5:
+                    continue
+                ma, mb = float(pa.mean()), float(pb.mean())
+                cov = float(((pa - ma) * (pb - mb)).mean())
+                ssim = ((2 * ma * mb + c1) * (2 * cov + c2)) / ((ma * ma + mb * mb + c1) * (sa * sa + sb * sb + c2))
+                ncc = cov / (sa * sb + 1e-4)
+                sim = (0.35 * ssim + 0.65 * ncc) if is_manga else (0.50 * ssim + 0.50 * ncc)
+                rd = float(np.abs(a[y0:y1, x0:x1][pm].astype(np.float32) - b[y0:y1, x0:x1][pm].astype(np.float32)).mean()) / 255.0
+                if not is_manga and rd > 0.16:
+                    sim -= min(0.45, (rd - 0.16) * 1.5)
+                sim = max(-1.0, min(1.0, sim))
+                sims.append(sim)
+                if sim >= match_th:
+                    cols.append(rd)
+        arr = np.array(sims, dtype=np.float32)
+        return n_valid, len(sims), float((arr >= match_th).mean()), float(np.median(arr)), float(np.percentile(arr, 75)), float(np.median(cols))
+
+    for is_manga in (False, True):
+        for use_mask in (None, mask):
+            fast_full = compare_aligned_patches(img_a, img_b, valid_mask=use_mask, is_manga=is_manga, compute_pixel_diff=True)
+            fast_grid = compare_aligned_patches(img_a, img_b, valid_mask=use_mask, is_manga=is_manga, compute_pixel_diff=False)
+            nv, nt, mr, med, p75, col = _naive_grid(img_a, img_b, use_mask, is_manga)
+            assert fast_full.n_valid_patches == nv == fast_grid.n_valid_patches
+            assert fast_full.n_textured_patches == nt == fast_grid.n_textured_patches
+            assert abs(fast_full.textured_match_ratio - mr) < 1e-5
+            assert abs(fast_full.median_sim - med) < 1e-4
+            assert abs(fast_full.p75_sim - p75) < 1e-4
+            assert abs(fast_full.mean_color_diff - col) < 1e-4
+            assert abs(fast_grid.median_sim - fast_full.median_sim) < 1e-6
+
+
+def test_blas_sift_matcher_and_multi_tier_cache_and_native_thread_guard(tmp_path: Path) -> None:
+    import cv2
+    from imgdedup.pipeline import _single_threaded_native_libs
+    from imgdedup.verify_cpu import _compact_descriptors, _match_l2_ratio_blas
+
+    rng = np.random.default_rng(42)
+    des_a = rng.integers(0, 200, size=(200, 128)).astype(np.float32)
+    des_b = des_a[:80].copy()
+    # Add mild jitter to matching rows + random distractors
+    des_b += rng.integers(-3, 4, size=des_b.shape).astype(np.float32)
+    des_b = np.clip(des_b, 0.0, 255.0)
+    des_b = np.vstack([des_b, rng.integers(0, 200, size=(120, 128)).astype(np.float32)])
+
+    # Compare BFMatcher vs BLAS on both float32 and uint8 compacted descriptors
+    bf = cv2.BFMatcher(cv2.NORM_L2, crossCheck=False)
+    knn = bf.knnMatch(des_b, des_a, k=2)
+    q_bf, t_bf, used = [], [], set()
+    for m, n in knn:
+        if m.distance < 0.75 * n.distance and m.trainIdx not in used:
+            q_bf.append(m.queryIdx)
+            t_bf.append(m.trainIdx)
+            used.add(m.trainIdx)
+
+    c_a, n2_a = _compact_descriptors("sift", des_a)
+    c_b, n2_b = _compact_descriptors("sift", des_b)
+    assert c_a is not None and c_a.dtype == np.uint8
+    assert c_b is not None and c_b.dtype == np.uint8
+    q_blas, t_blas = _match_l2_ratio_blas(c_b, c_a, ratio=0.75, norm2_b=n2_b, norm2_a=n2_a)
+    assert q_blas == q_bf
+    assert t_blas == t_bf
+
+    # Native thread guard sets cv2 threads to 1 inside context, yields worker_init, and restores afterward
+    orig_cv = cv2.getNumThreads()
+    with _single_threaded_native_libs() as worker_init:
+        assert callable(worker_init)
+        worker_init()
+        assert cv2.getNumThreads() == 1
+    assert cv2.getNumThreads() == orig_cv
+
+    # Multi-tier cache serves patch thumbs and keypoints without re-decoding evicted 640px images
+    img_paths = []
+    for i in range(20):
+        arr = rng.integers(0, 256, size=(480, 360, 3), dtype=np.uint8)
+        p = tmp_path / f"t_{i}.png"
+        Image.fromarray(arr).save(p)
+        img_paths.append(p)
+
+    vcache = CPUVerifierCache(max_images=16, max_patch_images=32, max_keypoints=64)
+    for i, p in enumerate(img_paths, start=1):
+        vcache.get_patch_image(i, p)
+        vcache.get_keypoints_entry(i, p, "sift")
+
+    # Image 1 was evicted from _images (max_images=16), but must still hit patch & keypoint caches
+    assert 1 not in vcache._images
+    assert 1 in vcache._patch_images
+    assert (1, "sift") in vcache._keypoints
+    # Delete file on disk to prove cached patch & keypoints never re-read disk!
+    img_paths[0].unlink()
+    patch1 = vcache.get_patch_image(1, img_paths[0])
+    assert max(patch1.shape[:2]) <= 384
+    pts1, des1, norm2_1, hw1 = vcache.get_keypoints_entry(1, img_paths[0], "sift")
+    assert hw1 == (480, 360)
+    assert pts1.flags.writeable is False

@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
+import cv2
 import numpy as np
 
 from imgdedup.candidates import (
@@ -48,6 +51,110 @@ from imgdedup.verify_dl import DEFAULT_DINOV2_MODEL, DLEmbedder, _clear_cuda_cac
 ProgressCallback = Callable[[str, int, int], None]
 
 _LOSSLESS_FORMATS = frozenset({"PNG", "JXL", "TIFF", "TIF", "BMP", "WEBP"})
+
+
+@contextmanager
+def _single_threaded_native_libs() -> Iterator[Callable[[], None]]:
+    """Temporarily set OpenCV, OpenMP, and BLAS inner thread pools to 1 for a Python worker pool.
+
+    Yields a `worker_init` callable suitable for `ThreadPoolExecutor(initializer=...)` because
+    OpenMP (`libgomp`) and OpenBLAS local thread limits are thread-local per pthread.
+    """
+    prev_cv_threads: int | None = None
+    try:
+        prev_cv_threads = int(cv2.getNumThreads())
+        cv2.setNumThreads(1)
+    except Exception:
+        prev_cv_threads = None
+
+    tp_ctx = None
+    try:
+        import threadpoolctl  # type: ignore[import-not-found]
+
+        tp_ctx = threadpoolctl.threadpool_limits(limits=1)
+        tp_ctx.__enter__()
+    except Exception:
+        tp_ctx = None
+
+    restorers: list[tuple[Callable[[int], object], int]] = []
+    worker_setters: list[Callable[[int], object]] = []
+
+    lib_paths: list[str] = []
+    try:
+        with open("/proc/self/maps", "r", encoding="utf-8", errors="ignore") as fh:
+            seen: set[str] = set()
+            for line in fh:
+                parts = line.split()
+                if len(parts) < 6:
+                    continue
+                path = parts[-1]
+                low = path.lower()
+                if ".so" in low and any(
+                    tok in low for tok in ("blas", "mkl", "blis", "gomp", "iomp", "omp")
+                ):
+                    if path not in seen:
+                        seen.add(path)
+                        lib_paths.append(path)
+    except OSError:
+        pass
+
+    for path in lib_paths:
+        try:
+            lib = ctypes.CDLL(path)
+            # Process-wide setters (only touch if threadpoolctl wasn't available)
+            if tp_ctx is None:
+                for get_name, set_name in (
+                    ("openblas_get_num_threads", "openblas_set_num_threads"),
+                    ("MKL_Get_Max_Threads", "MKL_Set_Num_Threads"),
+                    ("bli_thread_get_num_threads", "bli_thread_set_num_threads"),
+                ):
+                    getter = getattr(lib, get_name, None)
+                    setter = getattr(lib, set_name, None)
+                    if getter is not None and setter is not None:
+                        getter.restype = ctypes.c_int
+                        setter.argtypes = [ctypes.c_int]
+                        prev_n = int(getter())
+                        if prev_n > 1:
+                            setter(1)
+                            restorers.append((setter, prev_n))
+            # Thread-local setters needed inside each freshly-spawned worker thread
+            for local_set_name in (
+                "omp_set_num_threads",
+                "openblas_set_num_threads_local",
+                "MKL_Set_Num_Threads_Local",
+            ):
+                setter = getattr(lib, local_set_name, None)
+                if setter is not None:
+                    setter.argtypes = [ctypes.c_int]
+                    worker_setters.append(setter)
+        except Exception:
+            continue
+
+    def _worker_init() -> None:
+        for setter in worker_setters:
+            try:
+                setter(1)
+            except Exception:
+                pass
+
+    try:
+        yield _worker_init
+    finally:
+        for setter, prev_n in reversed(restorers):
+            try:
+                setter(prev_n)
+            except Exception:
+                pass
+        if tp_ctx is not None:
+            try:
+                tp_ctx.__exit__(None, None, None)
+            except Exception:
+                pass
+        if prev_cv_threads is not None:
+            try:
+                cv2.setNumThreads(prev_cv_threads)
+            except Exception:
+                pass
 
 
 def _index_single_image(path: Path, size: int, mtime_ns: int) -> ImageRecord | None:
@@ -684,7 +791,7 @@ def run_scan(
     # ------------------------------------------------------------------
     ambiguous_results: list[tuple[CandidatePair, VerificationResult]] = []
     cpu_moderate_matches: list[tuple[CandidatePair, VerificationResult]] = []
-    vcache = CPUVerifierCache(max_images=512, max_keypoints=1024)
+    vcache = CPUVerifierCache(max_images=512, max_patch_images=2048, max_keypoints=4096)
 
     def _consume_cpu_result(cand: CandidatePair, res: VerificationResult) -> None:
         if res.is_match and res.match_type is not None:
@@ -705,11 +812,16 @@ def run_scan(
             ambiguous_results.append((cand, res))
 
     total_cands = len(all_candidates)
+    stage3_workers = (
+        max(1, int(workers))
+        if workers is not None
+        else max(1, min(32, (os.cpu_count() or 4)))
+    )
     report_stride = 1 if total_cands <= 200 else min(16, max(1, total_cands // 200))
     _report("Verifying candidates (CPU)", 0, total_cands)
 
     try:
-        if max_workers <= 1 or total_cands < 16:
+        if stage3_workers <= 1 or total_cands < 16:
             for idx, cand in enumerate(all_candidates, start=1):
                 rec_a = records_by_id.get(cand.id_a)
                 rec_b = records_by_id.get(cand.id_b)
@@ -727,37 +839,48 @@ def run_scan(
                 if idx % report_stride == 0 or idx == total_cands:
                     _report("Verifying candidates (CPU)", idx, total_cands)
         else:
-            # Bounded chunk submission preserves cache locality on id_a and caps queued futures
-            chunk_sz = max(64, max_workers * 16)
+            # Sliding-window submission avoids chunk-boundary stalls while preserving id_a locality
+            max_in_flight = max(32, stage3_workers * 8)
+            cand_iter = iter(all_candidates)
+            in_flight: dict[Future[VerificationResult], CandidatePair] = {}
             done = 0
-            with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                for start in range(0, total_cands, chunk_sz):
-                    chunk = all_candidates[start : start + chunk_sz]
-                    fut_map = {}
-                    for cand in chunk:
-                        rec_a = records_by_id.get(cand.id_a)
-                        rec_b = records_by_id.get(cand.id_b)
-                        if rec_a is None or rec_b is None:
-                            done += 1
-                            continue
-                        fut = pool.submit(
-                            verify_pair_cpu,
-                            rec_a,
-                            rec_b,
-                            cand,
-                            scan_profile=scan_profile,
-                            allow_rotation=allow_rotation,
-                            verifier_cache=vcache,
-                        )
-                        fut_map[fut] = cand
 
-                    for fut in as_completed(fut_map):
-                        cand = fut_map[fut]
+            def _refill(pool: ThreadPoolExecutor) -> None:
+                nonlocal done
+                while len(in_flight) < max_in_flight:
+                    cand = next(cand_iter, None)
+                    if cand is None:
+                        break
+                    rec_a = records_by_id.get(cand.id_a)
+                    rec_b = records_by_id.get(cand.id_b)
+                    if rec_a is None or rec_b is None:
+                        done += 1
+                        continue
+                    fut = pool.submit(
+                        verify_pair_cpu,
+                        rec_a,
+                        rec_b,
+                        cand,
+                        scan_profile=scan_profile,
+                        allow_rotation=allow_rotation,
+                        verifier_cache=vcache,
+                    )
+                    in_flight[fut] = cand
+
+            with _single_threaded_native_libs() as worker_init, ThreadPoolExecutor(
+                max_workers=stage3_workers, initializer=worker_init
+            ) as pool:
+                _refill(pool)
+                while in_flight:
+                    completed, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                    for fut in completed:
+                        cand = in_flight.pop(fut)
                         res = fut.result()
                         _consume_cpu_result(cand, res)
                         done += 1
                         if done % report_stride == 0 or done == total_cands:
                             _report("Verifying candidates (CPU)", done, total_cands)
+                    _refill(pool)
             if done < total_cands:
                 _report("Verifying candidates (CPU)", total_cands, total_cands)
     finally:
